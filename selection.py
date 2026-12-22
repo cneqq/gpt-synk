@@ -113,9 +113,9 @@ def merge(stage: Path, root: Path, files: dict, selected: set[str]) -> dict:
                                 if (json.loads(line)["id"] in selected) == take:
                                     out.write(line.rstrip(b"\r\n")+b"\n")
             p.with_suffix(".merged").replace(p)
-        else:
+        elif not name.startswith("attachments/"):
             owners = {key for key in ids if key in name}
-            if not owners and not name.startswith("attachments/"):
+            if not owners:
                 opener = zstd.open if p.suffix == ".zst" else open
                 with opener(p,"rb") as stream:
                     row = json.loads(stream.readline())
@@ -123,9 +123,6 @@ def merge(stage: Path, root: Path, files: dict, selected: set[str]) -> dict:
                     require(key in ids, "Не удалось связать файл с чатом")
                     owners = {key}
             if owners and not owners <= selected:
-                continue
-            if not owners and (root/name).exists():
-                require(digest(root/name)==digest(p),"Не удалось определить владельца изменённого вложения")
                 continue
         kept[name] = digest(p)
     return kept

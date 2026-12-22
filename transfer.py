@@ -6,6 +6,7 @@ import tempfile
 import uuid
 import zipfile
 from pathlib import Path
+import attachments
 from profile_paths import Mapper
 from codex_app import stopped
 from snapshot import (inventory, scan, backup, read_db, require, sanitize, check,
@@ -90,7 +91,8 @@ def preview(path: Path) -> dict:
         return manifest(z)
 
 
-def install(package: Path, root: Path, mappings: dict, expected: dict, guard=stopped, *, selected=None, confirm_paths=None) -> Path:
+def install(package: Path, root: Path, mappings: dict, expected: dict, guard=stopped, *,
+            selected=None, confirm_paths=None, copies=None, attachments_only=False) -> Path:
     guard()
     require(root.is_absolute() and root.parent.is_dir() and root.parent!=root,"Проверьте папку назначения")
     if root.exists():
@@ -114,12 +116,11 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
                     with read_db(p) as db:
                         check(db)
         mapper=Mapper(m,root,mappings)
-        mapper.remap(stage)
         guard()
-        for p in root.glob("*.sqlite"):
-            if DATABASE.fullmatch(p.name):
-                require(p.name in m["files"],"Несовместимый набор версий баз")
-        names=[]
+        if not attachments_only:
+            for p in root.glob("*.sqlite"):
+                if DATABASE.fullmatch(p.name):
+                    require(p.name in m["files"],"Несовместимый набор версий баз")
         for n in m["files"]:
             p=root/n
             for parent in [p,*p.parents]:
@@ -127,17 +128,19 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
                     break
                 if parent.exists() or parent.is_symlink() or parent.is_junction():
                     plain(parent)
-            if n.endswith(".sqlite") and p.exists():
+            if not attachments_only and n.endswith(".sqlite") and p.exists():
                 with read_db(p) as db,read_db(stage/n) as incoming:
                     require(schema(db)==schema(incoming),"Схемы баз различаются")
-            names.append(n)
-            if n.endswith(".sqlite"):
-                names.extend(n+s for s in ("-wal","-shm","-journal"))
-        if selected is not None:
+        conflicts=attachments.prepare(stage,root,m,selected,mapper,attachments_only)
+        if attachments_only:
+            m["files"]={n:h for n,h in m["files"].items() if n.startswith("attachments/")}
+        else:
+            mapper.remap(stage)
+        if selected is not None and not attachments_only:
             from selection import merge
             m["files"]=merge(stage,root,m["files"],selected)
-            names=[n+s for n in m["files"] for s in
-                   (("", "-wal","-shm","-journal") if n.endswith(".sqlite") else ("",))]
+        names=[n+s for n in m["files"] for s in
+               (("", "-wal","-shm","-journal") if n.endswith(".sqlite") else ("",))]
         warnings=mapper.verify(stage,m["files"])
         if warnings and confirm_paths is not None:
             require(confirm_paths(warnings),"Перенос отменён. Файлы профиля не изменены.")
@@ -160,6 +163,7 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
                         "Обнаружен журнал без базы")
             if p.exists():
                 plain(p)
+                require(not n.startswith("attachments/"),"Вложение изменилось. Повторите синхронизацию.")
                 dest=save/n
                 dest.parent.mkdir(parents=True,exist_ok=True)
                 if n.endswith(".sqlite"):
@@ -171,7 +175,7 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
                     original.append(n)
         journal=save/"restore.json"
         journal.write_text(json.dumps(dict(root=str(root),original=original,files=names,
-            hashes={n:digest(save/n) for n in original})),encoding="utf8")
+            attachment_copies=conflicts,hashes={n:digest(save/n) for n in original})),encoding="utf8")
         guard()
         try:
             for n in names:
@@ -190,6 +194,8 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
         except Exception:
             restore(journal,guard)
             raise
+        if copies is not None:
+            copies.update(conflicts)
         return save
 
 

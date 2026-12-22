@@ -38,6 +38,7 @@ class Mapper:
         self.warnings=set()
         self.changed=0
         self.sessions={}
+        self.attachment_names={}
         if old and len(PureWindowsPath(clean(old)).parts)>=2:
             self.add(old,new)
         for key,value in (mappings or {}).items():
@@ -47,10 +48,17 @@ class Mapper:
     def add(self,old,new):
         self.rules[clean(old).rstrip("\\").casefold()]=clean(new)
 
+    def attachment(self,original,target):
+        self.attachment_names[clean(original).casefold()]=target
+        self.rules[clean(self.root/original).casefold()]=str(self.root/target)
+
     def translate(self,value):
         if not isinstance(value,str):
             return value
         path=clean(value)
+        relative=self.attachment_names.get(path.casefold())
+        if relative:
+            return relative if "/" in value else clean(relative)
         if not re.match(r"^[A-Za-z]:\\",path):
             return value
         parts=PureWindowsPath(path).parts
@@ -61,6 +69,10 @@ class Mapper:
             prefix=str(PureWindowsPath(*parts[:length])).rstrip("\\").casefold()
             if prefix in self.rules:
                 new=str(PureWindowsPath(self.rules[prefix],*parts[length:]))
+                if self.attachment_names and Path(new).is_relative_to(self.root):
+                    name=clean(Path(new).relative_to(self.root)).casefold()
+                    if name in self.attachment_names:
+                        new=str(self.root/self.attachment_names[name])
                 return value if new.casefold()==path.casefold() else new
         return value
 
@@ -154,7 +166,7 @@ class Mapper:
                 if col not in tables.get(table,set()):
                     continue
                 def update(raw):
-                    if not isinstance(raw,str) or not (":/" in raw or ":\\" in raw):
+                    if not isinstance(raw,str) or not (":/" in raw or ":\\" in raw or "attachments" in raw.lower()):
                         return raw
                     try:
                         data=json.loads(raw)
@@ -165,7 +177,7 @@ class Mapper:
                     return raw if self.changed==before else json.dumps(data,ensure_ascii=False,separators=(",",":"))
                 db.create_function("rewrite_metadata",1,update)
                 db.execute(f'update "{table}" set "{col}"=rewrite_metadata("{col}") '
-                           f'where typeof("{col}")="text" and (instr("{col}",?) or instr("{col}",?)) '
+                           f'where typeof("{col}")="text" and (instr("{col}",?) or instr("{col}",?) or "{col}" like \'%attachments%\') '
                            f'and "{col}"!=rewrite_metadata("{col}")',(":\\",":/"))
             db.commit()
             check(db)

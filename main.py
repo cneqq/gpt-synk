@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QPushButton, QSpinBox, QStackedWidget,
     QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 import network
+import attachments
 import devices
 import codex_app
 import versions
@@ -166,7 +167,7 @@ class ChatChoices(QDialog):
 class Window(QMainWindow):
     def __init__(self,home=HOME):
         super().__init__()
-        self.setWindowTitle("Codex Transfer   ·   0.2.2")
+        self.setWindowTitle("Codex Transfer   ·   0.2.3")
         self.resize(960,655)
         self.history=History(home)
         self.trust=home/"device.dpapi"
@@ -728,21 +729,25 @@ class Window(QMainWindow):
                 conflicts=[title for _,title,_,status in items if status==versions.CONFLICT]
             self.history.record(self.root,meta,path,"Получено",current,conflicts)
             self.recent()
-            if items==[]:
+            has_profile=any(n.startswith("state_") for n in current)
+            only=items==[] or (items is None and has_profile and not meta["chats"])
+            pending=attachments.plan(meta["files"],current)[0] if only else {}
+            if only and not pending:
                 self.report(100,"Чаты совпадают. Изменений нет.")
                 return
-            if items is None and any(n.startswith("state_") for n in current):
+            if items is None and has_profile and not only:
                 self.report(0,"Нет чатов для сравнения или не совпадает версия базы. Профиль не изменён.")
                 return
-            if not delta and not items:
+            if not delta and not items and not pending:
                 self.report(100,"У отправителя нет изменений. Локальная версия сохранена.")
                 return
-            selected=None
+            selected=set() if only else None
+            copies={}
             saved=dict(self.history.db.execute("select old,new from paths"))
             mapper=Mapper(meta,self.root)
             mappings={}
             missing={}
-            for old in meta["roots"]:
+            for old in (() if only else meta["roots"]):
                 proposed=mapper.translate(old)
                 chosen=saved.get(old) or proposed
                 if saved.get(old) and (not local_path(chosen) or not Path(chosen).is_dir()):
@@ -770,7 +775,11 @@ class Window(QMainWindow):
                     +"\n".join(conflicts[:6])+f"\n\nУстановить весь снимок в {self.root}?\n"
                     "Совпадающие файлы и базы будут заменены с резервной копией. "
                     "Чтобы оставить локальную версию, нажмите «Отмена». Пакет сохранится отдельно.")
-            if selected is not None:
+            if only:
+                automatic=trusted and bool(previous)
+                prompt=(f"Чаты совпадают. Сохранить вложения ({len(pending)})? "
+                        "Если содержимое отличается, обе версии останутся на этом ПК.")
+            elif selected is not None:
                 prompt=(f"Обновить чатов — {len(selected)}. Пропустить — {len(items)-len(selected)}.\n"
                         f"Профиль {self.root}\nСуществующие версии выбранных чатов будут заменены "
                         "после резервного копирования. Общие настройки останутся местными.")
@@ -796,7 +805,8 @@ class Window(QMainWindow):
                 with self.profile_lock:
                     transfer.stopped()
                     snapshot.require(fingerprints(self.root)==current,"Профиль изменился. Откройте пакет заново")
-                    save=transfer.install(path,self.root,mappings,meta,selected=selected,confirm_paths=confirm_paths)
+                    save=transfer.install(path,self.root,mappings,meta,selected=selected,confirm_paths=confirm_paths,
+                                          copies=copies,attachments_only=only)
                     after=fingerprints(self.root)
                     local=versions.signatures(self.root,after)
                     updates={k:(local[k],v) for k,v in meta.get("versions",{}).items()
@@ -807,14 +817,22 @@ class Window(QMainWindow):
                 save,after=result
                 self.sync.setText("Синхронизировать на этот ПК")
                 self.history.db.executemany("insert or replace into paths values(?,?)",
-                    [(old,mappings.get(old,"")) for old in meta["roots"]])
+                    [(old,mappings.get(old,"")) for old in meta["roots"] if not only])
                 kind="Импорт" if selected is None else f"Обновлено чатов — {len(selected)}"
-                self.history.record(self.root,meta,save,kind,after,[])
+                if only:
+                    kind="Перенос вложений"
+                if copies:
+                    kind+=f" · Сохранены обе версии вложений — {len(copies)}"
+                self.history.record(self.root,meta,save,kind,after,list(copies.values()))
                 self.recent()
                 self.menu.setCurrentRow(0)
                 def refreshed(data):
                     self.show_scan(data)
-                    self.report(100,"Перенос завершён. Резервная копия доступна в разделе «История».")
+                    if copies:
+                        self.report(100,f"Сохранены обе версии вложений — {len(copies)}. "
+                                    "Проверьте ссылки в чатах. Имена копий есть в разделе «История».")
+                    else:
+                        self.report(100,"Перенос завершён. Резервная копия доступна в разделе «История».")
                 self.run("Обновление данных",lambda:snapshot.scan(self.root,**self.opts),refreshed)
             self.run("Проверка, резервирование и установка",apply,complete)
         def compare():

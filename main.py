@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 import network
 import devices
+import codex_app
 import versions
 import snapshot
 import transfer
@@ -45,9 +46,15 @@ def ask(parent,title,text):
     box.setTextFormat(Qt.PlainText)
     box.setWindowTitle(title)
     box.setText(text)
-    yes=box.addButton("Продолжить",QMessageBox.AcceptRole)
+    closing=title=="Закрытие Codex"
+    yes=box.addButton("Закрыть и продолжить" if closing else "Продолжить",QMessageBox.AcceptRole)
     no=box.addButton("Отмена",QMessageBox.RejectRole)
     box.setDefaultButton(no)
+    if closing:
+        timeout=QTimer(box)
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(box.reject)
+        timeout.start(175000)
     box.exec()
     return box.clickedButton()==yes
 
@@ -58,6 +65,9 @@ class Bridge(QObject):
     progress=Signal(int,str)
     question=Signal(object)
     service=Signal(str)
+    incoming=Signal(object)
+    released=Signal()
+    restart_error=Signal(str)
 
 
 class Paths(QDialog):
@@ -154,7 +164,7 @@ class ChatChoices(QDialog):
 class Window(QMainWindow):
     def __init__(self,home=HOME):
         super().__init__()
-        self.setWindowTitle("Codex Transfer   ·   0.2.0")
+        self.setWindowTitle("Codex Transfer   ·   0.2.1")
         self.resize(1010,690)
         self.history=History(home)
         self.trust=home/"device.dpapi"
@@ -167,6 +177,11 @@ class Window(QMainWindow):
         self.bus.alert.connect(self.error)
         self.bus.progress.connect(self.report)
         self.bus.question.connect(self.answer)
+        self.bus.incoming.connect(self.reserve_sender)
+        self.bus.released.connect(self.release_sender)
+        self.bus.restart_error.connect(lambda text:QMessageBox.warning(self,"Запуск Codex",text))
+        self.receiver=None
+        self.sender_active=False
         self.busy=False
         self.stop=threading.Event()
         self.pause=threading.Event()
@@ -257,7 +272,7 @@ class Window(QMainWindow):
         self.interval.setValue(self.cfg.value("interval",0,type=int))
         form.addRow("Предлагать снимок каждые N минут",self.interval)
         page.addLayout(form)
-        page.addWidget(QLabel("Сопряжённый ПК может запрашивать снимки, пока приложение открыто."))
+        page.addWidget(QLabel("Перед синхронизацией подтвердите закрытие Codex на каждом ПК, где он открыт."))
         page.addWidget(button("Сохранить и проверить",self.configure))
         page.addStretch()
         self.timer=QTimer(self)
@@ -305,6 +320,55 @@ class Window(QMainWindow):
         self.listen()
         self.refresh()
 
+    def reserve_sender(self,request):
+        stop,event,result=request
+        if not (stop.is_set() or self.busy or self.receiver or self.sender_active or QApplication.activeModalWidget()):
+            self.sender_active=True
+            self.stack.setEnabled(False)
+            self.report(-1,"Сопряжённый ПК запрашивает синхронизацию")
+            result.append(True)
+        event.set()
+
+    def release_sender(self):
+        self.sender_active=False
+        self.stack.setEnabled(True)
+        self.report(100,"Сеанс синхронизации завершён")
+
+    def confirm_close(self,name,peer,stop):
+        event=threading.Event()
+        answer=[]
+        text=(f"Синхронизация с {peer}. Закрыть {name} на этом ПК?\n\n"
+              "Закроются все окна приложения. Сохраните изменения и дождитесь завершения задач. "
+              "После синхронизации или отмены приложение откроется снова.")
+        self.bus.question.emit((event,answer,text,"Закрытие Codex"))
+        if not event.wait(180) or stop.is_set() or not answer[0]:
+            return False
+        self.bus.progress.emit(-1,"Ожидание выхода из Codex. Если он остался в трее, выберите «Выход».")
+        return True
+
+    def reopen(self,session):
+        try:
+            session.finish()
+        except Exception:
+            self.bus.restart_error.emit("Не удалось открыть Codex. Запустите его вручную.")
+
+    def finish_receiver(self):
+        if self.receiver:
+            session,finished=self.receiver
+            self.receiver=None
+            finished.set()
+            if session.app:
+                try:
+                    folder=self.root.parent/"CodexTransfer-Backups"
+                    if any(json.loads(p.read_bytes())["root"]==str(self.root)
+                           for p in folder.glob("*/restore.json")):
+                        raise RuntimeError
+                except Exception:
+                    self.bus.restart_error.emit("Не удалось подтвердить завершение импорта. "
+                                                "Перед запуском Codex проверьте восстановление профиля.")
+                    return
+                self.reopen(session)
+
     def listen(self):
         if self.service_stop:
             self.service_stop.set()
@@ -331,17 +395,34 @@ class Window(QMainWindow):
                           else "Перенести данные на этот ПК")
         home,device=self.history.home,self.history.id
         self.link.setText(f"Сопряжено с {name}  ·  Приём запросов")
+        sender=None
         def prepare(path):
+            nonlocal sender
+            event=threading.Event()
+            accepted=[]
+            self.bus.incoming.emit((stop,event,accepted))
+            event.wait()
+            if not accepted:
+                raise RuntimeError("На компьютере выполняется другая операция. Повторите позже.")
+            sender=codex_app.Session()
             if not self.profile_lock.acquire(False):
                 raise RuntimeError("Идёт установка данных. Повторите позже.")
             try:
-                transfer.stopped()
+                sender.prepare(transfer.stopped,lambda app:self.confirm_close(app,name,stop),stop)
+                snapshot.require(not stop.is_set(),"Синхронизация отменена")
                 self.bus.service.emit(f"{name} запрашивает снимок  ·  Подготовка")
                 previous=versions.baseline(home,root,data["peer"]["device"])
                 transfer.export(root,path,device,previous=previous,**opts)
                 transfer.stopped()
+                self.bus.progress.emit(-1,"Снимок готов. Ожидание завершения синхронизации на другом ПК")
             finally:
                 self.profile_lock.release()
+        def release():
+            nonlocal sender
+            if sender is not None:
+                self.reopen(sender)
+                sender=None
+                self.bus.released.emit()
                 if not stop.is_set():
                     self.bus.service.emit(f"Сопряжено с {name}  ·  Приём запросов")
         def serve():
@@ -351,7 +432,7 @@ class Window(QMainWindow):
                 for retry in range(5):
                     try:
                         network.serve(path,lambda _:None,None,stop,lambda *_:None,port,
-                                      trusted=ctx,prepare=prepare)
+                                      trusted=ctx,prepare=prepare,release=release)
                         break
                     except OSError:
                         if retry==4 or stop.wait(.4):
@@ -406,20 +487,26 @@ class Window(QMainWindow):
             self.run("Поиск старого ПК в локальной сети",lambda:network.discover(port),found)
 
     def synchronize(self):
+        if self.busy or self.sender_active or self.receiver:
+            return
         if not self.peer:
             self.menu.setCurrentRow(0)
             self.report(0,"Сначала выберите роль на обоих компьютерах")
             return
         path=self.history.home/(uuid.uuid4().hex+".ctx")
         data=self.peer
+        session=codex_app.Session()
+        finished=threading.Event()
+        self.receiver=(session,finished)
         def work():
-            transfer.stopped()
             ctx=devices.context(data,False)
             host=devices.locate(data,self.pair_port,ctx)
-            self.bus.progress.emit(-1,"Подготовка снимка на другом ПК")
+            session.prepare(transfer.stopped,lambda app:self.confirm_close(app,data["peer"]["name"],self.stop),self.stop)
+            snapshot.require(not self.stop.is_set(),"Синхронизация отменена")
+            self.bus.progress.emit(-1,"Проверьте запрос на другом ПК. Ожидание снимка")
             try:
                 network.download(host,"",path,None,self.stop,self.pause,self.progress,
-                                 self.pair_port,trusted=ctx)
+                                 self.pair_port,trusted=ctx,finished=finished)
                 snapshot.require(transfer.preview(path)["device"]==data["peer"]["device"],
                                  "Идентификатор устройства изменился")
             finally:
@@ -432,7 +519,7 @@ class Window(QMainWindow):
         self.run("Поиск сопряжённого ПК",work,received,True,True)
 
     def schedule(self):
-        if not self.busy and not QApplication.activeModalWidget() and self.root.is_dir():
+        if not self.busy and not self.sender_active and not self.receiver and not QApplication.activeModalWidget() and self.root.is_dir():
             self.share()
 
     def refresh(self):
@@ -488,9 +575,13 @@ class Window(QMainWindow):
             callback(result)
         except Exception as exc:
             self.error(str(exc))
+        finally:
+            if not self.busy:
+                self.finish_receiver()
 
     def error(self,message):
         self.reset()
+        self.finish_receiver()
         self.report(0,"Операция остановлена")
         QMessageBox.warning(self,"Codex Transfer",message)
 
@@ -527,8 +618,8 @@ class Window(QMainWindow):
         return answer[0]
 
     def answer(self,args):
-        event,result,text=args
-        result.append(ask(self,"Подтверждение устройства",text))
+        event,result,text,*title=args
+        result.append(ask(self,title[0] if title else "Подтверждение устройства",text))
         event.set()
 
     def save(self):
@@ -690,7 +781,7 @@ class Window(QMainWindow):
         self.run("Сравнение снимков",compare,show)
 
     def closeEvent(self,event):
-        if self.busy:
+        if self.busy or self.sender_active or self.receiver:
             event.ignore()
             self.status.setText("Дождитесь завершения операции или остановите передачу")
         else:

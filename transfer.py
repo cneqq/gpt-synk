@@ -9,15 +9,9 @@ import zipfile
 from contextlib import closing
 from pathlib import Path
 from compression import zstd
-import psutil
+from codex_app import stopped
 from snapshot import (inventory, scan, backup, read_db, require, sanitize, check,
                       schema, digest, allowed, plain, DATABASE, SETTINGS)
-
-
-def stopped() -> None:
-    for proc in psutil.process_iter(["name"]):
-        if (proc.info["name"] or "").lower() in {"codex.exe","codex-desktop.exe","codex"}:
-            raise RuntimeError("Закройте Codex и его процессы перед установкой")
 
 
 def export(root: Path, output: Path, device="local", *, previous=None, **options) -> dict:

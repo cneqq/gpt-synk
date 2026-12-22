@@ -1,4 +1,5 @@
 import datetime as dt
+from contextlib import ExitStack
 import hashlib
 import ipaddress as ip
 import json
@@ -100,7 +101,7 @@ def pairing(sock):
     return hashlib.sha256(sock.get_channel_binding()).hexdigest()[:10]
 
 
-def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT, *, trusted=None, prepare=None):
+def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT, *, trusted=None, prepare=None, release=None):
     ctx,pin=(trusted,"") if trusted else identity()
     if not trusted:
         size=path.stat().st_size
@@ -121,7 +122,7 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                 except TimeoutError:
                     continue
                 try:
-                    with raw:
+                    with raw, ExitStack() as session:
                         if not local(host):
                             continue
                         raw.settimeout(8)
@@ -136,6 +137,8 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                                 token=secrets.token_hex(32)
                                 path.unlink(missing_ok=True)
                                 try:
+                                    if release:
+                                        session.callback(release)
                                     prepare(path)
                                     size=path.stat().st_size
                                     sha=digest(path)
@@ -184,7 +187,18 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
             udp.join(1)
 
 
-def download(host: str, code: str, path: Path, confirm, stop, pause, progress, port=PORT, *, trusted=None):
+def _hold_sender(resources,sock,finished):
+    # Keep the authenticated channel alive through conflict review and installation.
+    with resources:
+        try:
+            while not finished.wait(10):
+                send(sock,"pause")
+            send(sock,"done")
+        except OSError:
+            pass
+
+
+def download(host: str, code: str, path: Path, confirm, stop, pause, progress, port=PORT, *, trusted=None, finished=None):
     require(local(host) and (trusted or len(code)==12),"Проверьте локальный IPv4 и код")
     ctx=trusted or ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if not trusted:
@@ -196,7 +210,10 @@ def download(host: str, code: str, path: Path, confirm, stop, pause, progress, p
     with partial.open("xb") as f:
         while not stop.is_set():
             try:
-                with socket.create_connection((host,port),8) as raw,ctx.wrap_socket(raw) as sock, sock.makefile("rb") as stream:
+                with ExitStack() as resources:
+                    raw=resources.enter_context(socket.create_connection((host,port),8))
+                    sock=resources.enter_context(ctx.wrap_socket(raw))
+                    stream=resources.enter_context(sock.makefile("rb"))
                     pin=hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
                     require(trusted or secrets.compare_digest(pin[:12],code.lower()),"Неверный код устройства")
                     sock.settimeout(600 if trusted else 180)
@@ -235,7 +252,11 @@ def download(host: str, code: str, path: Path, confirm, stop, pause, progress, p
                         break
                     f.flush()
                     require(digest(partial)==sha,"Ошибка SHA-256")
-                    send(sock,"done")
+                    if trusted and finished is not None:
+                        threading.Thread(target=_hold_sender,args=(resources.pop_all(),sock,finished),
+                                         daemon=True).start()
+                    else:
+                        send(sock,"done")
                     break
             except OSError:
                 failures+=1

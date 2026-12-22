@@ -144,7 +144,7 @@ def remap(stage: Path, mappings: dict) -> None:
                 temp.unlink()
 
 
-def install(package: Path, root: Path, mappings: dict, expected: dict, guard=stopped) -> Path:
+def install(package: Path, root: Path, mappings: dict, expected: dict, guard=stopped, *, selected=None) -> Path:
     guard()
     require(root.is_absolute() and root.parent.is_dir() and root.parent!=root,"Проверьте папку назначения")
     if root.exists():
@@ -187,6 +187,11 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
             names.append(n)
             if n.endswith(".sqlite"):
                 names.extend(n+s for s in ("-wal","-shm","-journal"))
+        if selected is not None:
+            from selection import merge
+            m["files"]=merge(stage,root,m["files"],selected)
+            names=[n+s for n in m["files"] for s in
+                   (("", "-wal","-shm","-journal") if n.endswith(".sqlite") else ("",))]
         folder=root.parent/"CodexTransfer-Backups"
         folder.mkdir(exist_ok=True)
         plain(folder)

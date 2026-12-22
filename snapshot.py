@@ -30,7 +30,8 @@ def read_db(path: Path):
 
 def schema(db: sqlite3.Connection) -> dict:
     return {name: {c[1] for c in db.execute("select * from pragma_table_info(?)",(name,))}
-            for name, in db.execute("select name from sqlite_master where type='table'")}
+            for name, in db.execute("select name from sqlite_master where type='table'")
+            if not name.startswith("sqlite_")}
 
 
 def check(db: sqlite3.Connection) -> None:

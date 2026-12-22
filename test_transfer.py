@@ -164,3 +164,50 @@ class Transfer(unittest.TestCase):
             z.writestr("manifest.json",t.json.dumps(dict(version=1,files=names)))
         with self.assertRaises(ValueError):
             t.preview(self.out)
+
+    def test_select_chats(self):
+        import transfer as t
+        import selection
+        self.db.execute("insert into threads values('other','remote',0)")
+        self.db.commit()
+        (self.src/"sessions/other.jsonl").write_text('{"remote":true}')
+        index="session_index.jsonl"
+        (self.src/index).write_text('{"id":"other","v":1}\n{"id":"live","v":1}\n')
+        history="thread_history_1.sqlite"
+        with closing(sqlite3.connect(self.src/history)) as db:
+            db.executescript("create table thread_items(thread_id text,body text);"
+                             "insert into thread_items values('live','remote'),('other','remote');")
+        m=t.export(self.src,self.out)
+        guard=lambda:None
+        t.install(self.out,self.dst,{},m,guard)
+        for name,query in [(self.path.name,"update threads set cwd='local'"),
+                           (history,"update thread_items set body='local'")]:
+            with closing(sqlite3.connect(self.dst/name)) as db:
+                db.execute(query)
+                db.commit()
+        (self.dst/index).write_text('{"id":"other","v":2}\n{"id":"live","v":2}\n')
+        (self.dst/"sessions/other.jsonl").write_text('{"local":true}')
+        (self.dst/"sessions/live.jsonl").write_text('{"local":true}')
+        self.assertEqual(len(selection.choices(self.out,self.dst,m)),2)
+        save=t.install(self.out,self.dst,{},m,guard,selected={"live"})
+        with s.read_db(self.dst/history) as db:
+            self.assertEqual(dict(db.execute("select * from thread_items")),{"live":"remote","other":"local"})
+        with s.read_db(self.dst/self.path.name) as db:
+            self.assertEqual(dict(db.execute("select id,cwd from threads")),{"live":"C:/Alice/code","other":"local"})
+        self.assertEqual((self.dst/"sessions/other.jsonl").read_text(),'{"local":true}')
+        self.assertEqual((self.dst/"sessions/live.jsonl").read_text(),'{}')
+        self.assertEqual((save/"sessions/live.jsonl").read_text(),'{"local":true}')
+        self.assertEqual((self.dst/index).read_text(),'{"id":"other","v":2}\n{"id":"live","v":1}\n')
+
+    def test_choice_dialog(self):
+        import main
+        main.os.environ["QT_QPA_PLATFORM"]="offscreen"
+        app=main.QApplication.instance() or main.QApplication([])
+        dialog=main.ChatChoices(None,[("first","One",True),("second","Two",False)])
+        dialog.show()
+        app.processEvents()
+        self.assertEqual(dialog.selected(),{"second"})
+        dialog.fields["first"].setCurrentIndex(1)
+        dialog.fields["second"].setCurrentIndex(0)
+        self.assertEqual(dialog.selected(),{"first"})
+        dialog.close()

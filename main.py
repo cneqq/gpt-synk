@@ -8,13 +8,14 @@ import uuid
 from pathlib import Path
 from PySide6.QtCore import QObject, QSettings, QTimer, Signal, Qt, QLockFile
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow,
     QMessageBox, QProgressBar, QPushButton, QSpinBox, QStackedWidget,
     QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 import network
 import snapshot
 import transfer
+from selection import choices
 from history import History, fingerprints
 
 HOME=Path(os.environ["LOCALAPPDATA"])/"CodexTransfer"
@@ -91,10 +92,55 @@ class Paths(QDialog):
             field.setText(value)
 
 
+class ChatChoices(QDialog):
+    def __init__(self,parent,items):
+        super().__init__(parent)
+        self.setWindowTitle("Версии чатов")
+        self.resize(820,550)
+        layout=QVBoxLayout(self)
+        layout.addWidget(QLabel("Пропустить — оставить местный чат. Обновить — взять версию с другого ПК."))
+        layout.addWidget(QLabel("Прежняя версия сохранится в резервной копии. Новые чаты выбраны автоматически."))
+        search=QLineEdit()
+        search.setPlaceholderText("Поиск по названию или идентификатору")
+        layout.addWidget(search)
+        self.items=sorted(items,key=lambda item:not item[2])
+        self.fields={}
+        table=QTableWidget(len(items),3)
+        table.setHorizontalHeaderLabels(["Чат","На этом ПК","Действие"])
+        table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
+        table.setColumnWidth(1,145)
+        table.setColumnWidth(2,155)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        for i,(key,title,exists) in enumerate(self.items):
+            item=QTableWidgetItem(f"{title}   ·   {key[:8]}")
+            item.setToolTip(key)
+            table.setItem(i,0,item)
+            table.setItem(i,1,QTableWidgetItem("Есть версия" if exists else "Новый"))
+            field=QComboBox()
+            field.addItems(["Пропустить","Обновить"])
+            field.setCurrentIndex(0 if exists else 1)
+            self.fields[key]=field
+            table.setCellWidget(i,2,field)
+        def filter_rows(text):
+            for i,(key,title,_) in enumerate(self.items):
+                table.setRowHidden(i,text.casefold() not in (title+" "+key).casefold())
+        search.textChanged.connect(filter_rows)
+        layout.addWidget(table)
+        def choose_all(index):
+            for field in self.fields.values():
+                field.setCurrentIndex(index)
+        layout.addLayout(row(button("Пропустить все",lambda:choose_all(0)),
+                             button("Обновить все",lambda:choose_all(1)),
+                             button("Отмена",self.reject),button("Далее",self.accept)))
+
+    def selected(self):
+        return {key for key,field in self.fields.items() if field.currentIndex()==1}
+
+
 class Window(QMainWindow):
     def __init__(self,home=HOME):
         super().__init__()
-        self.setWindowTitle("Codex Transfer   ·   0.1.0")
+        self.setWindowTitle("Codex Transfer   ·   0.1.1")
         self.resize(1010,690)
         self.history=History(home)
         self.cfg=QSettings(str(home/"preferences.ini"),QSettings.IniFormat)
@@ -393,19 +439,35 @@ class Window(QMainWindow):
 
     def review(self,path):
         def show(result):
-            meta,current=result
+            meta,current,items=result
             delta,conflicts=self.history.compare(self.root,meta,current)
             self.history.record(self.root,meta,path,"Получено",current,conflicts)
             self.recent()
             self.menu.setCurrentRow(2)
-            if not delta:
+            if not items and any(n.startswith("state_") for n in current):
+                self.report(0,"Нет чатов для сравнения или не совпадает версия базы. Профиль не изменён.")
+                return
+            if not delta and not items:
                 self.report(100,"У отправителя нет изменений. Локальная версия сохранена.")
                 return
+            selected=None
+            if items:
+                dialog=ChatChoices(self,items)
+                if not dialog.exec():
+                    return
+                selected=dialog.selected()
+                if not selected:
+                    self.report(100,"Все чаты пропущены. Профиль не изменён.")
+                    return
             prompt=(f"Чатов {meta['chats']}   ·   Вложений {meta['attachments']}   ·   {size(meta['size'])}\n"
                     f"Изменений {len(delta)}   ·   Возможных конфликтов {len(conflicts)}\n"
                     +"\n".join(conflicts[:6])+f"\n\nУстановить весь снимок в {self.root}?\n"
                     "Совпадающие файлы и базы будут заменены с резервной копией. "
                     "Чтобы оставить локальную версию, нажмите «Отмена». Пакет сохранится отдельно.")
+            if selected is not None:
+                prompt=(f"Обновить чатов — {len(selected)}. Пропустить — {len(items)-len(selected)}.\n"
+                        f"Профиль {self.root}\nСуществующие версии выбранных чатов будут заменены "
+                        "после резервного копирования. Общие настройки останутся местными.")
             if not ask(self,"Сравнение версий",prompt):
                 return
             mappings={}
@@ -417,16 +479,20 @@ class Window(QMainWindow):
             def apply():
                 transfer.stopped()
                 snapshot.require(fingerprints(self.root)==current,"Профиль изменился. Откройте пакет заново")
-                save=transfer.install(path,self.root,mappings,meta)
+                save=transfer.install(path,self.root,mappings,meta,selected=selected)
                 return save,fingerprints(self.root)
             def complete(result):
                 save,after=result
                 self.history.db.executemany("insert or replace into paths values(?,?)",mappings.items())
-                self.history.record(self.root,meta,save,"Импорт",after,[])
+                kind="Импорт" if selected is None else f"Обновлено чатов — {len(selected)}"
+                self.history.record(self.root,meta,save,kind,after,[])
                 self.recent()
                 self.report(100,f"Установлено. Копия   {save}")
             self.run("Проверка, резервирование и установка",apply,complete)
-        self.run("Сравнение снимков",lambda:(transfer.preview(path),fingerprints(self.root)),show)
+        def compare():
+            meta=transfer.preview(path)
+            return meta,fingerprints(self.root),choices(path,self.root,meta)
+        self.run("Сравнение снимков",compare,show)
 
     def closeEvent(self,event):
         if self.busy:

@@ -2,13 +2,11 @@ import json
 import re
 import os
 import shutil
-import sqlite3
 import tempfile
 import uuid
 import zipfile
-from contextlib import closing
 from pathlib import Path
-from compression import zstd
+from profile_paths import Mapper
 from codex_app import stopped
 from snapshot import (inventory, scan, backup, read_db, require, sanitize, check,
                       schema, digest, allowed, plain, DATABASE, SETTINGS)
@@ -50,7 +48,7 @@ def export(root: Path, output: Path, device="local", *, previous=None, **options
         require(inventory(root,**options)==before,"Данные менялись. Закройте Codex и повторите")
         info=scan(stage,**options)
         info.pop("databases")
-        info.update(version=1,device=device,source=str(root),options=options,
+        info.update(version=1,device=device,source=str(root),source_home=str(Path.home()),options=options,
                     files={n:digest(stage/n) for n in before if (stage/n).is_file()})
         import versions
         info["versions"]=versions.signatures(stage,info["files"])
@@ -92,57 +90,7 @@ def preview(path: Path) -> dict:
         return manifest(z)
 
 
-def remap(stage: Path, mappings: dict) -> None:
-    def replace(value):
-        if not isinstance(value,str):
-            return value
-        clean=value.removeprefix("\\\\?\\")
-        for old,new in mappings.items():
-            base=old.removeprefix("\\\\?\\")
-            if base and (clean.casefold()==base.casefold() or clean.casefold().startswith(base.casefold()+"\\")):
-                return new+clean[len(base):]
-        return value
-
-    for p in stage.glob("*.sqlite"):
-        with closing(sqlite3.connect(p)) as db:
-            db.execute("pragma trusted_schema=off")
-            db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER,False)
-            db.create_function("mapped",1,replace)
-            for table,cols in schema(db).items():
-                fields=cols&{"cwd","rollout_path","rollout"}
-                if table=="project_roots" and "path" in cols:
-                    fields.add("path")
-                for col in fields:
-                    db.execute('update "'+table.replace('"','""')+f'" set "{col}"=mapped("{col}") '
-                               f'where typeof("{col}")="text" and "{col}"!=mapped("{col}")')
-            db.commit()
-            check(db)
-    for folder in ("sessions","archived_sessions"):
-        for p in (stage/folder).rglob("*.jsonl*"):
-            temp=p.with_suffix(".tmp")
-            opener=zstd.open if p.suffix==".zst" else open
-            modified=False
-            with opener(p,"rb") as src,opener(temp,"xb") as dst:
-                for line in src:
-                    row=json.loads(line)
-                    data=row.get("payload")
-                    if isinstance(data,dict) and row.get("type") in ("session_meta","turn_context"):
-                        before=data.copy()
-                        if "cwd" in data:
-                            data["cwd"]=replace(data["cwd"])
-                        if isinstance(data.get("runtime_workspace_roots"),list):
-                            data["runtime_workspace_roots"]=list(map(replace,data["runtime_workspace_roots"]))
-                        if data!=before:
-                            modified=True
-                            line=json.dumps(row,ensure_ascii=False).encode()+b"\n"
-                    dst.write(line)
-            if modified:
-                temp.replace(p)
-            else:
-                temp.unlink()
-
-
-def install(package: Path, root: Path, mappings: dict, expected: dict, guard=stopped, *, selected=None) -> Path:
+def install(package: Path, root: Path, mappings: dict, expected: dict, guard=stopped, *, selected=None, confirm_paths=None) -> Path:
     guard()
     require(root.is_absolute() and root.parent.is_dir() and root.parent!=root,"Проверьте папку назначения")
     if root.exists():
@@ -165,9 +113,9 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
                 if n.endswith(".sqlite"):
                     with read_db(p) as db:
                         check(db)
-        remap(stage,{m["source"]:str(root),**mappings})
+        mapper=Mapper(m,root,mappings)
+        mapper.remap(stage)
         guard()
-        root.mkdir(exist_ok=True)
         for p in root.glob("*.sqlite"):
             if DATABASE.fullmatch(p.name):
                 require(p.name in m["files"],"Несовместимый набор версий баз")
@@ -190,6 +138,12 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
             m["files"]=merge(stage,root,m["files"],selected)
             names=[n+s for n in m["files"] for s in
                    (("", "-wal","-shm","-journal") if n.endswith(".sqlite") else ("",))]
+        warnings=mapper.verify(stage,m["files"])
+        if warnings and confirm_paths is not None:
+            require(confirm_paths(warnings),"Перенос отменён. Файлы профиля не изменены.")
+        verified={n:digest(stage/n) for n in m["files"]}
+        guard()
+        root.mkdir(exist_ok=True)
         folder=root.parent/"CodexTransfer-Backups"
         folder.mkdir(exist_ok=True)
         plain(folder)
@@ -227,6 +181,11 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
                 p=root/n
                 p.parent.mkdir(parents=True,exist_ok=True)
                 (stage/n).replace(p)
+            for n,expected_hash in verified.items():
+                require(digest(root/n)==expected_hash,"Файл изменился после установки. Выполняется откат.")
+                if n.endswith(".sqlite"):
+                    with read_db(root/n) as db:
+                        check(db)
             journal.rename(save/"complete.json")
         except Exception:
             restore(journal,guard)

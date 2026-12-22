@@ -1,6 +1,6 @@
 import json
 import os
-import socket
+from html import escape
 import sys
 import threading
 import time
@@ -19,6 +19,7 @@ import versions
 import snapshot
 import transfer
 from selection import choices
+from profile_paths import Mapper, local_path
 from history import History, fingerprints
 
 HOME=Path(os.environ["LOCALAPPDATA"])/"CodexTransfer"
@@ -41,11 +42,13 @@ def row(*items):
     return layout
 
 
-def ask(parent,title,text):
+def ask(parent,title,text,details=None):
     box=QMessageBox(parent)
     box.setTextFormat(Qt.PlainText)
     box.setWindowTitle(title)
     box.setText(text)
+    if details:
+        box.setDetailedText(details)
     closing=title=="Закрытие Codex"
     yes=box.addButton("Закрыть и продолжить" if closing else "Продолжить",QMessageBox.AcceptRole)
     no=box.addButton("Отмена",QMessageBox.RejectRole)
@@ -76,20 +79,19 @@ class Paths(QDialog):
         self.setWindowTitle("Папки проектов")
         self.resize(850,490)
         layout=QVBoxLayout(self)
-        layout.addWidget(QLabel("Выберите существующие папки. Пустое поле оставит исходный путь."))
+        text=QLabel("Эти папки не найдены. Укажите, где лежат проекты на этом ПК, или оставьте поле пустым. "
+                    "История сохранится, но проект может не открыться.")
+        text.setWordWrap(True)
+        layout.addWidget(text)
         table=QTableWidget(len(roots),3)
         table.setHorizontalHeaderLabels(["На отправителе","На этом компьютере",""])
         table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
         table.horizontalHeader().setSectionResizeMode(1,QHeaderView.Stretch)
         self.fields={}
-        for i,old in enumerate(roots):
-            src=Path(old.removeprefix("\\\\?\\"))
-            guess=parent.history.mapping(old)
-            if not guess and len(src.parts)>3 and src.parts[1].lower()=="users":
-                proposed=Path.home().joinpath(*src.parts[3:])
-                if proposed.is_dir():
-                    guess=str(proposed)
-            field=QLineEdit(guess)
+        for i,(old,guess) in enumerate(roots.items()):
+            field=QLineEdit()
+            field.setPlaceholderText(guess)
+            field.setToolTip(guess)
             self.fields[old]=field
             item=QTableWidgetItem(old)
             item.setFlags(Qt.ItemIsEnabled)
@@ -164,8 +166,8 @@ class ChatChoices(QDialog):
 class Window(QMainWindow):
     def __init__(self,home=HOME):
         super().__init__()
-        self.setWindowTitle("Codex Transfer   ·   0.2.1")
-        self.resize(1010,690)
+        self.setWindowTitle("Codex Transfer   ·   0.2.2")
+        self.resize(960,655)
         self.history=History(home)
         self.trust=home/"device.dpapi"
         self.peer=None
@@ -190,7 +192,7 @@ class Window(QMainWindow):
         layout=QVBoxLayout(body)
         main=QHBoxLayout()
         self.menu=QListWidget()
-        self.menu.setFixedWidth(205)
+        self.menu.setFixedWidth(196)
         self.stack=QStackedWidget()
         self.menu.currentRowChanged.connect(self.stack.setCurrentIndex)
         main.addWidget(self.menu)
@@ -198,6 +200,7 @@ class Window(QMainWindow):
         layout.addLayout(main,1)
         self.status=QLabel("Готово")
         self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.bar=QProgressBar()
         self.bar.setTextVisible(False)
@@ -210,6 +213,10 @@ class Window(QMainWindow):
         layout.addWidget(self.bar)
 
         page=self.page("Главная")
+        self.facts=QTextBrowser()
+        self.facts.setFixedHeight(208)
+        page.addWidget(self.facts)
+        page.addSpacing(15)
         self.link=QLabel()
         self.link.setTextFormat(Qt.PlainText)
         self.link.setWordWrap(True)
@@ -219,49 +226,57 @@ class Window(QMainWindow):
         self.new=button("Это новое устройство",lambda:self.pair(False))
         self.sync=button("Синхронизировать на этот ПК",self.synchronize)
         self.forget=button("Удалить сопряжение",self.unpair)
-        page.addLayout(row(self.old,self.new,self.sync,self.forget))
-        self.facts=QTextBrowser()
-        page.addWidget(self.facts)
-        page.addLayout(row(button("Обновить",self.refresh),button("Создать пакет",self.save),
-                           button("Открыть пакет",self.open_package)))
-        page=self.page("Перенос")
-        page.addWidget(QLabel("На старом компьютере"))
-        page.addWidget(button("Подготовить снимок и отправить",self.share))
-        page.addSpacing(24)
-        page.addWidget(QLabel("На новом компьютере"))
+        self.sync.setObjectName("primary")
+        page.addLayout(row(self.old,self.new,self.sync))
+        page.addStretch()
+        page=self.page("Разовый перенос")
+        page.addWidget(QLabel("Как перенести историю без сопряжения?"))
+        self.method=QComboBox()
+        self.method.addItems(["Сохранить в файл","Открыть файл","Отправить по коду","Получить по коду"])
+        page.addWidget(self.method)
+        self.connection=QWidget()
+        connection=QVBoxLayout(self.connection)
+        connection.setContentsMargins(0,0,0,0)
         self.ip=QLineEdit()
         self.ip.setPlaceholderText("Локальный IPv4")
         self.code=QLineEdit()
         self.code.setPlaceholderText("Одноразовый код")
-        page.addLayout(row(self.ip,button("Найти устройства",self.search)))
-        page.addWidget(self.code)
-        page.addWidget(button("Получить и проверить",self.pull))
+        connection.addLayout(row(self.ip,button("Найти ПК",self.search)))
+        connection.addWidget(self.code)
+        page.addWidget(self.connection)
+        actions=(self.save,self.open_package,self.share,self.pull)
+        self.execute=button("Сохранить",lambda:actions[self.method.currentIndex()]())
+        self.execute.setObjectName("primary")
+        def mode(index):
+            self.connection.setVisible(index==3)
+            self.execute.setText(("Сохранить","Выбрать файл","Создать код","Получить")[index])
+        self.method.currentIndexChanged.connect(mode)
+        mode(0)
+        page.addWidget(self.execute)
         page.addStretch()
-        page=self.page("Синхронизация")
+        page=self.page("История")
         self.log=QTextBrowser()
-        page.addWidget(QLabel(f"{socket.gethostname()}   ·   {self.history.id[:10]}"))
         page.addWidget(self.log)
-        page.addLayout(row(button("Предложить снимок",self.share),button("Синхронизировать",self.synchronize),
-                           button("Разобрать пакет",self.open_package)))
-        page.addWidget(button("Открыть полученные пакеты",lambda: os.startfile(home)))
-        page.addWidget(button("Восстановить резервную копию",self.recover))
+        page.addLayout(row(button("Полученные файлы",lambda: os.startfile(home)),
+                           button("Восстановить копию",self.recover)))
         page=self.page("Настройки")
         self.path=QLineEdit(self.cfg.value("root",str(snapshot.DEFAULT)))
         page.addLayout(row(self.path,button("Выбрать папку",self.choose)))
         self.options={}
         for key,label,default in [("attachments","Файлы вложений",True),
                                   ("archives","Архивные чаты",False),
-                                  ("settings","Все настройки из глобальной базы SQLite",False)]:
+                                  ("settings","Общие настройки Codex",False)]:
             cb=QCheckBox(label)
             cb.setChecked(self.cfg.value(key,default,type=bool))
             self.options[key]=cb
             page.addWidget(cb)
-        info=QLabel("Всегда включены история, сессии, проекты и цели. Исключены логи, кэш, "
-                    "ключи авторизации, конфигурация команд и рабочие деревья. "
-                    "Передавайте пакеты только между своими ПК.")
+        info=QLabel("Чаты и список проектов переносятся всегда. Папки с кодом нужно перенести отдельно.")
         info.setWordWrap(True)
         page.addWidget(info)
-        form=QFormLayout()
+        self.advanced=QCheckBox("Показать дополнительные настройки")
+        page.addWidget(self.advanced)
+        details=QWidget()
+        form=QFormLayout(details)
         self.port=QSpinBox()
         self.port.setRange(1024,65535)
         self.port.setValue(self.cfg.value("port",network.PORT,type=int))
@@ -271,8 +286,11 @@ class Window(QMainWindow):
         self.interval.setSpecialValueText("Выключено")
         self.interval.setValue(self.cfg.value("interval",0,type=int))
         form.addRow("Предлагать снимок каждые N минут",self.interval)
-        page.addLayout(form)
-        page.addWidget(QLabel("Перед синхронизацией подтвердите закрытие Codex на каждом ПК, где он открыт."))
+        form.addRow(self.forget)
+        form.addRow(button("Проверить базы",self.details))
+        page.addWidget(details)
+        details.hide()
+        self.advanced.toggled.connect(details.setVisible)
         page.addWidget(button("Сохранить и проверить",self.configure))
         page.addStretch()
         self.timer=QTimer(self)
@@ -384,7 +402,7 @@ class Window(QMainWindow):
         for b in (self.sync,self.forget):
             b.setVisible(bool(self.peer))
         if not self.peer:
-            self.link.setText("Первый перенос по Wi-Fi  ·  Выберите роль на каждом ПК в одной сети"
+            self.link.setText("Подключите оба компьютера к одной сети. Начните со старого ПК, затем выберите новый."
                               if not self.trust.exists() else "Сопряжение недоступно. Выполните его заново.")
             return
         data=self.peer
@@ -529,17 +547,26 @@ class Window(QMainWindow):
             self.run("Анализ профиля",lambda:snapshot.scan(self.root,**self.opts),self.show_scan)
 
     def show_scan(self,d):
-        self.facts.setPlainText(f"Codex обнаружен\n{self.root}\n\nЧаты     {d['chats']}      "
-            f"Проекты     {d['projects']}      Вложения     {d['attachments']}\n"
-            f"Объём до фильтрации     {size(d['size'])}\n\nБазы SQLite\n"+
-            "\n".join(f"{n}     ·     таблиц {len(t)}" for n,t in d["databases"].items()))
+        total=f"{d['size']/1073741824:.1f} ГБ" if d["size"]>=1073741824 else size(d["size"])
+        stats=[("Чаты",d["chats"]),("Проекты",d["projects"]),("Вложения",d["attachments"]),("Объём",total)]
+        cells="".join(f'<td width="25%"><span style="white-space:pre;color:#afbfce">{label}     </span>'
+                      f'<b>{value}</b></td>' for label,value in stats)
+        self.facts.setHtml(f'<p style="color:#8ce4df;font-size:15pt"><b>Codex на этом ПК</b></p>'
+                           f'<p>{escape(str(self.root))}</p><br><table width="100%"><tr>{cells}</tr></table>')
+
+    def details(self):
+        def show(data):
+            self.show_scan(data)
+            QMessageBox.information(self,"Базы Codex","\n".join(
+                f"{n}     ·     таблиц {len(t)}" for n,t in data["databases"].items()) or "Базы не найдены")
+        self.run("Проверка структуры баз",lambda:snapshot.scan(self.root,**self.opts),show)
 
     def recent(self):
         lines=[]
         for version,at,peer,kind,path,conflicts in self.history.recent(self.root):
-            lines.append(f"№{version}    {at}    {kind}    {peer[:10]}\n{path}")
+            lines.append(f"{at}    {kind}\n{path}")
             lines.extend("Конфликт   "+n for n in json.loads(conflicts))
-        self.log.setPlainText("\n".join(lines) or "Ещё нет синхронизаций. Введите адрес и код на вкладке «Перенос».")
+        self.log.setPlainText("\n".join(lines) or "Здесь появится история переносов и резервных копий.")
 
     def run(self,label,task,callback,net=False,receiver=False):
         if self.busy:
@@ -619,7 +646,7 @@ class Window(QMainWindow):
 
     def answer(self,args):
         event,result,text,*title=args
-        result.append(ask(self,title[0] if title else "Подтверждение устройства",text))
+        result.append(ask(self,title[0] if title else "Подтверждение устройства",text,*title[1:]))
         event.set()
 
     def save(self):
@@ -701,7 +728,6 @@ class Window(QMainWindow):
                 conflicts=[title for _,title,_,status in items if status==versions.CONFLICT]
             self.history.record(self.root,meta,path,"Получено",current,conflicts)
             self.recent()
-            self.menu.setCurrentRow(2)
             if items==[]:
                 self.report(100,"Чаты совпадают. Изменений нет.")
                 return
@@ -713,11 +739,21 @@ class Window(QMainWindow):
                 return
             selected=None
             saved=dict(self.history.db.execute("select old,new from paths"))
-            mappings={old:saved[old] for old in meta["roots"] if saved.get(old)}
+            mapper=Mapper(meta,self.root)
+            mappings={}
+            missing={}
+            for old in meta["roots"]:
+                proposed=mapper.translate(old)
+                chosen=saved.get(old) or proposed
+                if saved.get(old) and (not local_path(chosen) or not Path(chosen).is_dir()):
+                    chosen=proposed
+                if local_path(chosen) and Path(chosen).is_dir():
+                    mappings[old]=chosen
+                else:
+                    missing[old]=proposed
             automatic=(trusted and previous and items and
                        all(r[3] in (versions.NEW,versions.REMOTE) for r in items) and
-                       all(old in saved for old in meta["roots"]) and
-                       all(Path(p).is_dir() for p in mappings.values()))
+                       not missing)
             if items:
                 if automatic:
                     selected={r[0] for r in items}
@@ -740,16 +776,27 @@ class Window(QMainWindow):
                         "после резервного копирования. Общие настройки останутся местными.")
             if not automatic and not ask(self,"Сравнение версий",prompt):
                 return
-            if meta["roots"] and not automatic:
-                dlg=Paths(self,meta["roots"])
+            if missing:
+                dlg=Paths(self,missing)
                 if not dlg.exec():
                     return
-                mappings={old:f.text() for old,f in dlg.fields.items() if f.text()}
+                mappings.update({old:f.text().strip() for old,f in dlg.fields.items() if f.text().strip()})
+            def confirm_paths(warnings):
+                event=threading.Event()
+                answer=[]
+                text=(f"Не удалось проверить некоторые пути ({len(warnings)}). "
+                      "Часть проектов или вложений может не открыться.\n\n"+"\n".join(warnings[:6]))
+                if len(warnings)>6:
+                    text+=f"\nИ ещё {len(warnings)-6}"
+                self.bus.question.emit((event,answer,text+"\n\nПродолжить перенос?","Проверка путей",
+                                        "\n".join(warnings) if len(warnings)>6 else None))
+                event.wait()
+                return answer[0]
             def apply():
                 with self.profile_lock:
                     transfer.stopped()
                     snapshot.require(fingerprints(self.root)==current,"Профиль изменился. Откройте пакет заново")
-                    save=transfer.install(path,self.root,mappings,meta,selected=selected)
+                    save=transfer.install(path,self.root,mappings,meta,selected=selected,confirm_paths=confirm_paths)
                     after=fingerprints(self.root)
                     local=versions.signatures(self.root,after)
                     updates={k:(local[k],v) for k,v in meta.get("versions",{}).items()
@@ -764,7 +811,11 @@ class Window(QMainWindow):
                 kind="Импорт" if selected is None else f"Обновлено чатов — {len(selected)}"
                 self.history.record(self.root,meta,save,kind,after,[])
                 self.recent()
-                self.report(100,f"Установлено. Копия   {save}")
+                self.menu.setCurrentRow(0)
+                def refreshed(data):
+                    self.show_scan(data)
+                    self.report(100,"Перенос завершён. Резервная копия доступна в разделе «История».")
+                self.run("Обновление данных",lambda:snapshot.scan(self.root,**self.opts),refreshed)
             self.run("Проверка, резервирование и установка",apply,complete)
         def compare():
             meta=transfer.preview(path)
@@ -800,6 +851,9 @@ QListWidget::item {padding:14px;border-radius:7px}
 QListWidget::item:selected {background:#233e51;color:#8ce4df}
 QPushButton {background:#26384a;color:#c5f6ef;border:1px solid #365669;border-radius:8px;padding:10px}
 QPushButton:hover {background:#35556b}
+QPushButton#primary {background:#25665f;border-color:#388a81;color:#ffffff}
+QPushButton#primary:hover {background:#317b73}
+QComboBox {background:#1b222e;border:1px solid #365669;border-radius:6px;padding:4px 8px}
 QPushButton:disabled {color:#738496}
 QProgressBar {background:#202b39;border:0}
 QProgressBar::chunk {background:#65d5c1}

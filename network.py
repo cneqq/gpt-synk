@@ -1,5 +1,8 @@
 import datetime as dt
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import select
+import operation
+from operation import VERSION
 import hashlib
 import ipaddress as ip
 import json
@@ -101,7 +104,30 @@ def pairing(sock):
     return hashlib.sha256(sock.get_channel_binding()).hexdigest()[:10]
 
 
-def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT, *, trusted=None, prepare=None, release=None):
+@contextmanager
+def watch(sock,stop,preparing=None):
+    done=threading.Event()
+    def monitor():
+        while not done.wait(.15):
+            try:
+                if preparing and preparing.is_set() and select.select([sock],[],[],0)[0]:
+                    stop.set()
+                if stop.is_set():
+                    sock.shutdown(socket.SHUT_RDWR)
+                    return
+            except (OSError,ValueError):
+                return
+    thread=threading.Thread(target=monitor,daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(1)
+
+
+def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT, *, trusted=None, prepare=None, release=None,
+          begin=None,status=None,version_check=None):
     ctx,pin=(trusted,"") if trusted else identity()
     if not trusted:
         size=path.stat().st_size
@@ -121,6 +147,7 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                     raw,(host,_)=listener.accept()
                 except TimeoutError:
                     continue
+                cancel=None
                 try:
                     with raw, ExitStack() as session:
                         if not local(host):
@@ -129,7 +156,18 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                         with ctx.wrap_socket(raw,server_side=True) as sock, sock.makefile("rb") as stream:
                             hello=receive(stream)
                             if trusted and hello.get("probe"):
+                                if hello.get("version"):
+                                    send(sock,{"version":VERSION})
                                 continue
+                            modern=hello.get("version")==VERSION
+                            cancel=threading.Event() if trusted else stop
+                            preparing=threading.Event()
+                            session.enter_context(watch(sock,cancel,preparing))
+                            def report(message):
+                                if status:
+                                    status(message)
+                                if modern and preparing.is_set():
+                                    send(sock,{"stage":message})
                             if trusted and not hello.get("token"):
                                 if stop.is_set():
                                     break
@@ -139,9 +177,15 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                                 try:
                                     if release:
                                         session.callback(release)
-                                    prepare(path)
-                                    size=path.stat().st_size
-                                    sha=digest(path)
+                                    preparing.set()
+                                    if begin:
+                                        begin(cancel,hello)
+                                    with operation.scope(cancel,report):
+                                        prepare(path)
+                                        operation.check("Проверка контрольной суммы")
+                                        size=path.stat().st_size
+                                        sha=digest(path)
+                                    preparing.clear()
                                 except Exception as exc:
                                     send(sock,{"error":str(exc) if isinstance(exc,(ValueError,RuntimeError))
                                                else "Не удалось создать снимок на другом ПК"})
@@ -149,11 +193,14 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                                 if stop.is_set():
                                     break
                             elif trusted and not paired:
+                                send(sock,{"error":"Передача завершена или отменена"})
                                 continue
+                            elif not trusted and not paired and version_check:
+                                version_check(hello.get("version"))
                             if paired and not secrets.compare_digest(hello.get("token",""),token):
                                 continue
                             sock.settimeout(180)
-                            send(sock,dict(name=socket.gethostname(),size=size,sha=sha))
+                            send(sock,dict(name=socket.gethostname(),size=size,sha=sha,version=VERSION))
                             if not paired:
                                 if not trusted and not confirm(host,hello["name"],size,pairing(sock)):
                                     continue
@@ -162,14 +209,21 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                                 paired=True
                             send(sock,token)
                             with path.open("rb") as f:
-                                while not stop.is_set():
+                                while not stop.is_set() and not cancel.is_set():
                                     offset=receive(stream)
+                                    if modern and isinstance(offset,dict) and "stage" in offset:
+                                        if status:
+                                            status("Получатель · "+str(offset["stage"])[:160])
+                                        send(sock,"ok")
+                                        continue
                                     if offset=="done":
                                         if not trusted:
                                             return
                                         paired=False
                                         break
                                     if offset=="pause":
+                                        if status:
+                                            status("Передача приостановлена")
                                         continue
                                     require(type(offset)==int and 0<=offset<size,"Неверное смещение")
                                     f.seek(offset)
@@ -180,6 +234,9 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                                 path.unlink(missing_ok=True)
                 except (OSError,ValueError,TypeError,KeyError,AttributeError):
                     continue
+                finally:
+                    if trusted and cancel and cancel.is_set():
+                        paired=False
             if not trusted:
                 raise InterruptedError("Передача остановлена")
         finally:
@@ -187,18 +244,25 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
             udp.join(1)
 
 
-def _hold_sender(resources,sock,finished):
+def _hold_sender(resources,sock,stream,finished,stop,modern,stage):
     # Keep the authenticated channel alive through conflict review and installation.
     with resources:
         try:
-            while not finished.wait(10):
-                send(sock,"pause")
+            while not finished.wait(.5 if modern else 5):
+                if modern:
+                    send(sock,{"stage":stage() if stage else "Проверка и установка"})
+                    if receive(stream)!="ok":
+                        break
+                else:
+                    send(sock,"pause")
             send(sock,"done")
         except OSError:
-            pass
+            if not finished.is_set():
+                stop.set()
 
 
-def download(host: str, code: str, path: Path, confirm, stop, pause, progress, port=PORT, *, trusted=None, finished=None):
+def download(host: str, code: str, path: Path, confirm, stop, pause, progress, port=PORT, *, trusted=None, finished=None,
+             version_check=None,status=None,stage=None,days=0):
     require(local(host) and (trusted or len(code)==12),"Проверьте локальный IPv4 и код")
     ctx=trusted or ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if not trusted:
@@ -213,16 +277,23 @@ def download(host: str, code: str, path: Path, confirm, stop, pause, progress, p
                 with ExitStack() as resources:
                     raw=resources.enter_context(socket.create_connection((host,port),8))
                     sock=resources.enter_context(ctx.wrap_socket(raw))
+                    resources.enter_context(watch(sock,stop))
                     stream=resources.enter_context(sock.makefile("rb"))
                     pin=hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
                     require(trusted or secrets.compare_digest(pin[:12],code.lower()),"Неверный код устройства")
                     sock.settimeout(600 if trusted else 180)
-                    send(sock,dict(name=socket.gethostname(),token=token))
+                    send(sock,dict(name=socket.gethostname(),token=token,version=VERSION,days=days))
                     meta=receive(stream)
+                    while "stage" in meta:
+                        if status:
+                            status("Отправитель · "+str(meta["stage"])[:160])
+                        meta=receive(stream)
                     if "error" in meta:
                         raise RuntimeError("Другой ПК. "+meta["error"])
                     size=meta["size"]
                     if not token:
+                        if version_check:
+                            version_check(meta.get("version"))
                         require(trusted or confirm(host,meta["name"],size,pairing(sock)),"Подключение отменено")
                         send(sock,"accept")
                         sha=meta["sha"]
@@ -253,12 +324,15 @@ def download(host: str, code: str, path: Path, confirm, stop, pause, progress, p
                     f.flush()
                     require(digest(partial)==sha,"Ошибка SHA-256")
                     if trusted and finished is not None:
-                        threading.Thread(target=_hold_sender,args=(resources.pop_all(),sock,finished),
+                        threading.Thread(target=_hold_sender,args=(resources.pop_all(),sock,stream,finished,stop,
+                                         meta.get("version")==VERSION,stage),
                                          daemon=True).start()
                     else:
                         send(sock,"done")
                     break
             except OSError:
+                if stop.is_set():
+                    raise operation.Cancelled()
                 failures+=1
                 if not token or failures>5:
                     raise

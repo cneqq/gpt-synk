@@ -1,4 +1,4 @@
-"""Graceful shutdown of the local desktop app, never of CLI processes."""
+"""Close the desktop app and optionally stop only its verified process tree."""
 import ctypes
 import os
 import time
@@ -10,6 +10,7 @@ import win32api
 import win32con
 import win32gui
 import win32process
+import operation
 
 
 def packaged(path: Path) -> bool:
@@ -57,6 +58,21 @@ class Desktop:
     target: str
     windows: list
 
+    def owned(self):
+        parents={p.pid for _,p in self.windows if p.is_running()}
+        result=[]
+        for proc in processes():
+            try:
+                exe=Path(proc.exe())
+                ancestry={p.pid for p in proc.parents()}
+                if (proc.pid in parents or parents.intersection(ancestry)
+                        or (packaged(self.path) and exe==self.path)):
+                    proc.create_time()
+                    result.append(proc)
+            except psutil.NoSuchProcess:
+                continue
+        return result
+
     def close(self):
         for hwnd,proc in self.windows:
             if (proc.is_running() and win32gui.IsWindow(hwnd) and
@@ -96,6 +112,10 @@ def desktop():
         return True
     win32gui.EnumWindows(visit,None)
     paths={apps[proc.pid][1] for _,proc in windows}
+    if not paths:
+        for pid,(proc,path) in apps.items():
+            if packaged(path):
+                return Desktop(path,launch_target(pid,path),[])
     if len(paths)!=1:
         raise RuntimeError("Нет единственного приложения Codex с видимым окном. "
                            "Проверьте трей и терминалы. Закройте Codex вручную и повторите.")
@@ -107,7 +127,7 @@ class Session:
     def __init__(self):
         self.app=None
 
-    def prepare(self,guard,confirm,stop,timeout=45):
+    def prepare(self,guard,confirm,stop,timeout=45,force_confirm=None):
         try:
             guard()
             return
@@ -118,14 +138,30 @@ class Session:
         if not confirm(name) or stop.is_set():
             raise RuntimeError("Закрытие Codex отменено. Синхронизация остановлена.")
         self.app=app
+        owned=app.owned() if force_confirm else []
         app.close()
-        deadline=time.monotonic()+timeout
+        deadline=time.monotonic()+(min(timeout,10) if force_confirm else timeout)
         while True:
             try:
                 guard()
                 return
             except RuntimeError:
                 if time.monotonic()>=deadline:
+                    if stop.is_set():
+                        raise operation.Cancelled()
+                    alive=[p for p in owned if p.is_running()]
+                    if alive and force_confirm:
+                        if not force_confirm(len(alive)) or stop.is_set():
+                            raise operation.Cancelled()
+                        for proc in reversed(alive):
+                            try:
+                                if proc.is_running():
+                                    proc.terminate()
+                            except psutil.NoSuchProcess:
+                                continue
+                        force_confirm=None
+                        deadline=time.monotonic()+8
+                        continue
                     raise RuntimeError("Codex не завершил работу. Проверьте трей, открытые задачи "
                                        "и терминалы. Синхронизация остановлена.")
                 # WM_CLOSE is asynchronous. Even on cancellation wait for the exit

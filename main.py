@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QPushButton, QSpinBox, QStackedWidget,
     QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 import network
+import operation
+import projects
 import attachments
 import devices
 import codex_app
@@ -167,7 +169,7 @@ class ChatChoices(QDialog):
 class Window(QMainWindow):
     def __init__(self,home=HOME):
         super().__init__()
-        self.setWindowTitle("Codex Transfer   ·   0.2.3")
+        self.setWindowTitle("Codex Transfer   ·   "+operation.VERSION)
         self.resize(960,655)
         self.history=History(home)
         self.trust=home/"device.dpapi"
@@ -207,7 +209,12 @@ class Window(QMainWindow):
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(6)
         self.pauseBtn=button("Пауза",self.toggle)
-        self.cancel=button("Остановить",self.stop.set)
+        self.cancel=button("Отмена",self.cancel_operation)
+        self.incoming_stop=None
+        self.stage=""
+        self.poll=QTimer(self)
+        self.poll.timeout.connect(self.dismiss_cancelled)
+        self.poll.start(200)
         self.pauseBtn.hide()
         self.cancel.hide()
         layout.addLayout(row(self.status,self.pauseBtn,self.cancel))
@@ -258,9 +265,12 @@ class Window(QMainWindow):
         page=self.page("История")
         self.log=QTextBrowser()
         page.addWidget(self.log)
+        self.repair_button=button("Вернуть названия проектов из последнего пакета",self.repair_projects)
+        page.addWidget(self.repair_button)
         page.addLayout(row(button("Полученные файлы",lambda: os.startfile(home)),
                            button("Восстановить копию",self.recover)))
         page=self.page("Настройки")
+        page.setSpacing(8)
         self.path=QLineEdit(self.cfg.value("root",str(snapshot.DEFAULT)))
         page.addLayout(row(self.path,button("Выбрать папку",self.choose)))
         self.options={}
@@ -271,7 +281,18 @@ class Window(QMainWindow):
             cb.setChecked(self.cfg.value(key,default,type=bool))
             self.options[key]=cb
             page.addWidget(cb)
-        info=QLabel("Чаты и список проектов переносятся всегда. Папки с кодом нужно перенести отдельно.")
+        self.period=QComboBox()
+        self.period.addItems(["Все чаты","Активны за последние","Неактивны дольше"])
+        self.days=QSpinBox()
+        self.days.setRange(1,3650)
+        self.days.setSuffix(" дн.")
+        days=self.cfg.value("days",0,type=int)
+        self.days.setValue(abs(days) or 5)
+        self.period.setCurrentIndex(1 if days>0 else 2 if days<0 else 0)
+        self.days.setEnabled(bool(days))
+        self.period.currentIndexChanged.connect(lambda i:self.days.setEnabled(bool(i)))
+        page.addLayout(row(self.period,self.days))
+        info=QLabel("Названия проектов переносятся вместе с чатами. Папки с кодом перенесите отдельно.")
         info.setWordWrap(True)
         page.addWidget(info)
         self.advanced=QCheckBox("Показать дополнительные настройки")
@@ -287,8 +308,9 @@ class Window(QMainWindow):
         self.interval.setSpecialValueText("Выключено")
         self.interval.setValue(self.cfg.value("interval",0,type=int))
         form.addRow("Предлагать снимок каждые N минут",self.interval)
-        form.addRow(self.forget)
-        form.addRow(button("Проверить базы",self.details))
+        form.addRow(row(self.forget,button("Проверить базы",self.details)))
+        details.setStyleSheet("QPushButton,QSpinBox {padding:5px}")
+        details.setMinimumHeight(145)
         page.addWidget(details)
         details.hide()
         self.advanced.toggled.connect(details.setVisible)
@@ -328,6 +350,7 @@ class Window(QMainWindow):
             self.trust.unlink(missing_ok=True)
         self.root=target
         self.opts={k:v.isChecked() for k,v in self.options.items()}
+        self.opts["days"]=(0,1,-1)[self.period.currentIndex()]*self.days.value()
         self.number=self.port.value()
         self.pair_port=self.number+1 if self.number<65535 else 65534
         for k,v in dict(self.opts,root=str(self.root),port=self.number,interval=self.interval.value()).items():
@@ -343,15 +366,49 @@ class Window(QMainWindow):
         stop,event,result=request
         if not (stop.is_set() or self.busy or self.receiver or self.sender_active or QApplication.activeModalWidget()):
             self.sender_active=True
+            self.incoming_stop=stop
+            self.cancel.show()
+            self.start=None
             self.stack.setEnabled(False)
             self.report(-1,"Сопряжённый ПК запрашивает синхронизацию")
             result.append(True)
         event.set()
 
     def release_sender(self):
+        cancelled=self.incoming_stop and self.incoming_stop.is_set()
+        self.incoming_stop=None
+        self.cancel.hide()
         self.sender_active=False
         self.stack.setEnabled(True)
-        self.report(100,"Сеанс синхронизации завершён")
+        self.report(0 if cancelled else 100,"Синхронизация отменена" if cancelled else "Сеанс синхронизации завершён")
+
+    def cancel_operation(self):
+        (self.incoming_stop or self.stop).set()
+        self.report(-1,"Отмена операции. Дождитесь завершения безопасного отката")
+
+    def dismiss_cancelled(self):
+        if (self.busy or self.receiver or self.sender_active) and (self.incoming_stop or self.stop).is_set():
+            dialog=QApplication.activeModalWidget()
+            if isinstance(dialog,QDialog) and dialog.parentWidget() is self:
+                dialog.reject()
+
+    def phase(self,text):
+        self.stage=text
+        self.bus.progress.emit(-1,text)
+
+    def check_version(self,version):
+        if version==operation.VERSION:
+            return
+        event=threading.Event()
+        answer=[]
+        other=str(version)[:24] if version else "старая версия без номера"
+        self.bus.question.emit((event,answer,
+            f"На этом ПК версия {operation.VERSION}, на другом — {other}. "
+            "Фильтр чатов, отмена и передача проектов могут работать не полностью. "
+            "Рекомендуем обновить оба ПК. Продолжить?","Разные версии"))
+        event.wait()
+        if not answer[0]:
+            raise operation.Cancelled()
 
     def confirm_close(self,name,peer,stop):
         event=threading.Event()
@@ -364,6 +421,16 @@ class Window(QMainWindow):
             return False
         self.bus.progress.emit(-1,"Ожидание выхода из Codex. Если он остался в трее, выберите «Выход».")
         return True
+
+    def confirm_force(self,count):
+        event=threading.Event()
+        answer=[]
+        self.bus.question.emit((event,answer,
+            f"Codex не вышел. Осталось процессов приложения — {count}. "
+            "Принудительное завершение может прервать задачи и потерять несохранённые данные. "
+            "Завершить эти процессы и продолжить?","Принудительное завершение Codex"))
+        event.wait()
+        return answer[0]
 
     def reopen(self,session):
         try:
@@ -415,11 +482,22 @@ class Window(QMainWindow):
         home,device=self.history.home,self.history.id
         self.link.setText(f"Сопряжено с {name}  ·  Приём запросов")
         sender=None
+        request_stop=None
+        request_days=0
+        def begin(cancel,hello):
+            nonlocal request_stop,request_days
+            request_stop=cancel
+            request_days=hello.get("days",0)
+            snapshot.require(type(request_days)==int and abs(request_days)<=3650,"Неверный период")
+            if opts["days"] and request_days and opts["days"]!=request_days:
+                raise ValueError("Разные фильтры активности. Выберите один период на обоих ПК или отключите фильтр на одном.")
+            if hello.get("version")!=operation.VERSION:
+                self.check_version(hello.get("version"))
         def prepare(path):
             nonlocal sender
             event=threading.Event()
             accepted=[]
-            self.bus.incoming.emit((stop,event,accepted))
+            self.bus.incoming.emit((request_stop,event,accepted))
             event.wait()
             if not accepted:
                 raise RuntimeError("На компьютере выполняется другая операция. Повторите позже.")
@@ -427,11 +505,13 @@ class Window(QMainWindow):
             if not self.profile_lock.acquire(False):
                 raise RuntimeError("Идёт установка данных. Повторите позже.")
             try:
-                sender.prepare(transfer.stopped,lambda app:self.confirm_close(app,name,stop),stop)
+                operation.check("Проверка и закрытие Codex")
+                sender.prepare(transfer.stopped,lambda app:self.confirm_close(app,name,request_stop),request_stop,
+                               force_confirm=self.confirm_force)
                 snapshot.require(not stop.is_set(),"Синхронизация отменена")
-                self.bus.service.emit(f"{name} запрашивает снимок  ·  Подготовка")
+                self.bus.service.emit(f"Синхронизация с {name}")
                 previous=versions.baseline(home,root,data["peer"]["device"])
-                transfer.export(root,path,device,previous=previous,**opts)
+                transfer.export(root,path,device,previous=previous,**dict(opts,days=request_days or opts["days"]))
                 transfer.stopped()
                 self.bus.progress.emit(-1,"Снимок готов. Ожидание завершения синхронизации на другом ПК")
             finally:
@@ -450,8 +530,8 @@ class Window(QMainWindow):
                 ctx=devices.context(data,True)
                 for retry in range(5):
                     try:
-                        network.serve(path,lambda _:None,None,stop,lambda *_:None,port,
-                                      trusted=ctx,prepare=prepare,release=release)
+                        network.serve(path,lambda _:None,None,stop,self.progress,port,
+                                      trusted=ctx,prepare=prepare,release=release,begin=begin,status=self.phase)
                         break
                     except OSError:
                         if retry==4 or stop.wait(.4):
@@ -517,15 +597,18 @@ class Window(QMainWindow):
         session=codex_app.Session()
         finished=threading.Event()
         self.receiver=(session,finished)
+        self.stop=threading.Event()
         def work():
             ctx=devices.context(data,False)
-            host=devices.locate(data,self.pair_port,ctx)
-            session.prepare(transfer.stopped,lambda app:self.confirm_close(app,data["peer"]["name"],self.stop),self.stop)
+            host=devices.locate(data,self.pair_port,ctx,self.check_version)
+            session.prepare(transfer.stopped,lambda app:self.confirm_close(app,data["peer"]["name"],self.stop),self.stop,
+                            force_confirm=self.confirm_force)
             snapshot.require(not self.stop.is_set(),"Синхронизация отменена")
-            self.bus.progress.emit(-1,"Проверьте запрос на другом ПК. Ожидание снимка")
+            self.phase("Проверьте запрос на другом ПК. Ожидание снимка")
             try:
                 network.download(host,"",path,None,self.stop,self.pause,self.progress,
-                                 self.pair_port,trusted=ctx,finished=finished)
+                                 self.pair_port,trusted=ctx,finished=finished,status=self.phase,
+                                 stage=lambda:self.stage,days=self.opts["days"])
                 snapshot.require(transfer.preview(path)["device"]==data["peer"]["device"],
                                  "Идентификатор устройства изменился")
             finally:
@@ -552,7 +635,9 @@ class Window(QMainWindow):
         stats=[("Чаты",d["chats"]),("Проекты",d["projects"]),("Вложения",d["attachments"]),("Объём",total)]
         cells="".join(f'<td width="25%"><span style="white-space:pre;color:#afbfce">{label}     </span>'
                       f'<b>{value}</b></td>' for label,value in stats)
-        self.facts.setHtml(f'<p style="color:#8ce4df;font-size:15pt"><b>Codex на этом ПК</b></p>'
+        days=self.opts["days"]
+        period=(f" · активны за {days} дн." if days>0 else f" · неактивны более {-days} дн." if days else "")
+        self.facts.setHtml(f'<p style="color:#8ce4df;font-size:15pt"><b>Codex на этом ПК{period}</b></p>'
                            f'<p>{escape(str(self.root))}</p><br><table width="100%"><tr>{cells}</tr></table>')
 
     def details(self):
@@ -563,6 +648,7 @@ class Window(QMainWindow):
         self.run("Проверка структуры баз",lambda:snapshot.scan(self.root,**self.opts),show)
 
     def recent(self):
+        self.repair_button.setVisible(any(self.history.home.glob("*.ctx")))
         lines=[]
         for version,at,peer,kind,path,conflicts in self.history.recent(self.root):
             lines.append(f"{at}    {kind}\n{path}")
@@ -574,18 +660,22 @@ class Window(QMainWindow):
             return
         self.busy=True
         self.stack.setEnabled(False)
-        self.stop.clear()
+        if not self.receiver:
+            self.stop=threading.Event()
+        self.stage=label
         self.pause.clear()
         self.pauseBtn.setText("Пауза")
         self.pauseBtn.setVisible(receiver)
-        self.cancel.setVisible(net)
+        self.cancel.setVisible(label not in ("Восстановление","Обновление данных"))
         self.report(-1,label)
         self.start=None
         def worker():
             try:
-                value=task()
+                with operation.scope(self.stop,self.phase):
+                    operation.check()
+                    value=task()
             except Exception as exc:
-                self.bus.alert.emit(str(exc) or type(exc).__name__)
+                self.bus.alert.emit("Операция отменена" if self.stop.is_set() else str(exc) or type(exc).__name__)
             else:
                 self.bus.done.emit(callback,value)
         threading.Thread(target=worker,daemon=True).start()
@@ -593,6 +683,8 @@ class Window(QMainWindow):
     def reset(self):
         self.busy=False
         self.stack.setEnabled(True)
+        if self.peer:
+            self.link.setText(f"Сопряжено с {self.peer['peer']['name']}  ·  Приём запросов")
         self.pauseBtn.hide()
         self.cancel.hide()
         self.report(100,"Готово")
@@ -610,6 +702,9 @@ class Window(QMainWindow):
     def error(self,message):
         self.reset()
         self.finish_receiver()
+        if message=="Операция отменена":
+            self.report(0,message)
+            return
         self.report(0,"Операция остановлена")
         QMessageBox.warning(self,"Codex Transfer",message)
 
@@ -619,6 +714,7 @@ class Window(QMainWindow):
         self.status.setText(text)
 
     def progress(self,n,total):
+        self.stage="Передача данных"
         now=time.monotonic()
         if self.start is None:
             self.start=self.last=now
@@ -626,7 +722,7 @@ class Window(QMainWindow):
             return
         self.last=now
         rate=n/max(.01,now-self.start)
-        self.bus.progress.emit(int(n*100/total),f"{size(n)} из {size(total)}    {size(rate)}/с    "
+        self.bus.progress.emit(int(n*100/total),f"Передача  ·  {size(n)} из {size(total)}    {size(rate)}/с    "
                                f"осталось {int((total-n)/rate)} с")
 
     def toggle(self):
@@ -636,6 +732,7 @@ class Window(QMainWindow):
         else:
             self.pause.set()
             self.pauseBtn.setText("Продолжить")
+            self.report(self.bar.value(),"Передача приостановлена")
 
     def confirm(self,host,name,n,key):
         event=threading.Event()
@@ -660,6 +757,35 @@ class Window(QMainWindow):
         path=QFileDialog.getOpenFileName(self,"Открыть пакет",str(self.history.home),"Codex Transfer (*.ctx)")[0]
         if path:
             self.review(Path(path))
+
+    def repair_projects(self):
+        packages=list(self.history.home.glob("*.ctx"))
+        if not packages:
+            self.report(0,"Нет сохранённых пакетов")
+            return
+        path=max(packages,key=lambda p:p.stat().st_mtime)
+        stamp=time.strftime("%d.%m.%Y %H:%M",time.localtime(path.stat().st_mtime))
+        if not ask(self,"Названия проектов",f"Восстановить проекты из пакета от {stamp}? "
+                   "Будут обновлены названия, пути и связи чатов с проектами. Переписка останется прежней."):
+            return
+        session=codex_app.Session()
+        self.receiver=(session,threading.Event())
+        self.stop=threading.Event()
+        saved=dict(self.history.db.execute("select old,new from paths"))
+        def work():
+            meta=transfer.preview(path)
+            session.prepare(transfer.stopped,lambda app:self.confirm_close(app,"локальным пакетом",self.stop),
+                            self.stop,force_confirm=self.confirm_force)
+            mappings={k:v for k,v in saved.items() if k in meta["roots"] and local_path(v) and Path(v).is_dir()}
+            with self.profile_lock:
+                save=transfer.install(path,self.root,mappings,meta,projects_only=True,selected=set())
+            return meta,save
+        def complete(result):
+            meta,save=result
+            self.history.record(self.root,meta,save,"Восстановление проектов",{},[])
+            self.recent()
+            self.report(100,"Названия проектов восстановлены. Переписка сохранена.")
+        self.run("Восстановление названий проектов",work,complete)
 
     def recover(self):
         folder=self.root.parent/"CodexTransfer-Backups"
@@ -701,7 +827,8 @@ class Window(QMainWindow):
                 addresses=", ".join(str(a.ip) for a in network.interfaces() if not a.ip.is_loopback)
                 self.bus.progress.emit(-1,f"{addresses}   ·   {size(meta['size'])}   ·   Код   {code}")
             try:
-                network.serve(path,ready,self.confirm,self.stop,self.progress,self.number)
+                network.serve(path,ready,self.confirm,self.stop,self.progress,self.number,
+                              version_check=self.check_version,status=self.phase)
             finally:
                 path.unlink(missing_ok=True)
         self.run("Подготовка снимка",work,lambda _:self.report(100,"Пакет передан"),True)
@@ -716,14 +843,16 @@ class Window(QMainWindow):
         path=self.history.home/(uuid.uuid4().hex+".ctx")
         def work():
             try:
-                network.download(host,code,path,self.confirm,self.stop,self.pause,self.progress,self.number)
+                network.download(host,code,path,self.confirm,self.stop,self.pause,self.progress,self.number,
+                                 version_check=self.check_version,status=self.phase)
             finally:
                 path.with_suffix(".partial").unlink(missing_ok=True)
         self.run("Соединение",work,lambda _:self.review(path),True,True)
 
     def review(self,path,trusted=False):
         def show(result):
-            meta,current,items,previous=result
+            meta,current,items,previous,repair=result
+            self.stage="Выбор чатов и подтверждение переноса"
             delta,conflicts=self.history.compare(self.root,meta,current)
             if items is not None:
                 conflicts=[title for _,title,_,status in items if status==versions.CONFLICT]
@@ -732,13 +861,13 @@ class Window(QMainWindow):
             has_profile=any(n.startswith("state_") for n in current)
             only=items==[] or (items is None and has_profile and not meta["chats"])
             pending=attachments.plan(meta["files"],current)[0] if only else {}
-            if only and not pending:
+            if only and not pending and not repair:
                 self.report(100,"Чаты совпадают. Изменений нет.")
                 return
             if items is None and has_profile and not only:
                 self.report(0,"Нет чатов для сравнения или не совпадает версия базы. Профиль не изменён.")
                 return
-            if not delta and not items and not pending:
+            if not delta and not items and not pending and not repair:
                 self.report(100,"У отправителя нет изменений. Локальная версия сохранена.")
                 return
             selected=set() if only else None
@@ -747,7 +876,7 @@ class Window(QMainWindow):
             mapper=Mapper(meta,self.root)
             mappings={}
             missing={}
-            for old in (() if only else meta["roots"]):
+            for old in (() if only and not repair else meta["roots"]):
                 proposed=mapper.translate(old)
                 chosen=saved.get(old) or proposed
                 if saved.get(old) and (not local_path(chosen) or not Path(chosen).is_dir()):
@@ -767,22 +896,28 @@ class Window(QMainWindow):
                     if not dialog.exec():
                         return
                     selected=dialog.selected()
-                if not selected:
+                if not selected and not repair:
                     self.report(100,"Все чаты пропущены. Профиль не изменён.")
                     return
+                if not selected:
+                    only=True
             prompt=(f"Чатов {meta['chats']}   ·   Вложений {meta['attachments']}   ·   {size(meta['size'])}\n"
                     f"Изменений {len(delta)}   ·   Возможных конфликтов {len(conflicts)}\n"
                     +"\n".join(conflicts[:6])+f"\n\nУстановить весь снимок в {self.root}?\n"
                     "Совпадающие файлы и базы будут заменены с резервной копией. "
                     "Чтобы оставить локальную версию, нажмите «Отмена». Пакет сохранится отдельно.")
             if only:
-                automatic=trusted and bool(previous)
-                prompt=(f"Чаты совпадают. Сохранить вложения ({len(pending)})? "
+                automatic=trusted and bool(previous) and not repair
+                prompt=("Обновить список и названия проектов без замены переписки?" if repair else
+                        f"Чаты совпадают. Сохранить вложения ({len(pending)})? "
                         "Если содержимое отличается, обе версии останутся на этом ПК.")
             elif selected is not None:
                 prompt=(f"Обновить чатов — {len(selected)}. Пропустить — {len(items)-len(selected)}.\n"
                         f"Профиль {self.root}\nСуществующие версии выбранных чатов будут заменены "
                         "после резервного копирования. Общие настройки останутся местными.")
+            if repair and not only:
+                automatic=False
+                prompt+="\nНазвания проектов будут обновлены по данным отправителя."
             if not automatic and not ask(self,"Сравнение версий",prompt):
                 return
             if missing:
@@ -806,9 +941,11 @@ class Window(QMainWindow):
                     transfer.stopped()
                     snapshot.require(fingerprints(self.root)==current,"Профиль изменился. Откройте пакет заново")
                     save=transfer.install(path,self.root,mappings,meta,selected=selected,confirm_paths=confirm_paths,
-                                          copies=copies,attachments_only=only)
-                    after=fingerprints(self.root)
-                    local=versions.signatures(self.root,after)
+                                          copies=copies,attachments_only=only and not repair,projects_only=only and repair,
+                                          include_files=bool(pending))
+                    with operation.scope():
+                        after=fingerprints(self.root)
+                        local=versions.signatures(self.root,after)
                     updates={k:(local[k],v) for k,v in meta.get("versions",{}).items()
                              if k in local and (selected is None or k in selected)}
                     versions.baseline(self.history.home,self.root,meta["device"],updates)
@@ -817,10 +954,10 @@ class Window(QMainWindow):
                 save,after=result
                 self.sync.setText("Синхронизировать на этот ПК")
                 self.history.db.executemany("insert or replace into paths values(?,?)",
-                    [(old,mappings.get(old,"")) for old in meta["roots"] if not only])
+                    [(old,mappings.get(old,"")) for old in meta["roots"] if not only or repair])
                 kind="Импорт" if selected is None else f"Обновлено чатов — {len(selected)}"
                 if only:
-                    kind="Перенос вложений"
+                    kind="Обновление проектов" if repair else "Перенос вложений"
                 if copies:
                     kind+=f" · Сохранены обе версии вложений — {len(copies)}"
                 self.history.record(self.root,meta,save,kind,after,list(copies.values()))
@@ -838,15 +975,17 @@ class Window(QMainWindow):
         def compare():
             meta=transfer.preview(path)
             current=fingerprints(self.root)
-            rows=choices(path,self.root,meta)
+            legacy=[]
+            rows=choices(path,self.root,meta,legacy)
+            repair=projects.pending(self.root,dict(meta,projects_data=meta.get("projects_data",legacy)),Mapper(meta,self.root))
             previous=versions.baseline(self.history.home,self.root,meta["device"])
             if not rows:
-                return meta,current,None,previous
+                return meta,current,None,previous,repair
             here=versions.signatures(self.root,current)
             items=versions.compare(rows,here,meta,previous)
             equal={k:(v,v) for k,v in here.items() if meta.get("versions",{}).get(k)==v}
             versions.baseline(self.history.home,self.root,meta["device"],equal)
-            return meta,current,items,previous
+            return meta,current,items,previous,repair
         self.run("Сравнение снимков",compare,show)
 
     def closeEvent(self,event):

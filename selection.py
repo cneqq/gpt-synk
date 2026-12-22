@@ -11,7 +11,7 @@ from pathlib import Path
 from snapshot import DATABASE, SETTINGS, backup, check, digest, read_db, require, schema
 
 
-def choices(package: Path, root: Path, meta: dict) -> list:
+def choices(package: Path, root: Path, meta: dict, legacy_projects=None) -> list:
     state = next(n for n in meta["files"] if n.startswith("state_"))
     if not (root/state).exists():
         return []
@@ -21,6 +21,9 @@ def choices(package: Path, root: Path, meta: dict) -> list:
             shutil.copyfileobj(src, dst)
         require(digest(path) == meta["files"][state], "Повреждена база чатов")
         with read_db(root/state) as local, read_db(path) as incoming:
+            if legacy_projects is not None and "projects_data" not in meta:
+                from projects import catalog
+                legacy_projects.extend(catalog(incoming))
             existing = {r[0] for r in local.execute("select id from threads")}
             cols = schema(incoming)["threads"]
             label = "title" if "title" in cols else "id"

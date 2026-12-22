@@ -2,6 +2,7 @@
 import json
 import re
 import sqlite3
+import operation
 from compression import zstd
 from contextlib import closing
 from pathlib import Path, PureWindowsPath
@@ -166,6 +167,7 @@ class Mapper:
                 if col not in tables.get(table,set()):
                     continue
                 def update(raw):
+                    operation.check()
                     if not isinstance(raw,str) or not (":/" in raw or ":\\" in raw or "attachments" in raw.lower()):
                         return raw
                     try:
@@ -190,6 +192,7 @@ class Mapper:
         modified=False
         with opener(p,"rb") as src,opener(temp,"xb") as dst:
             for line in src:
+                operation.check()
                 old+=len(line)
                 row=json.loads(line)
                 data=row.get("payload")

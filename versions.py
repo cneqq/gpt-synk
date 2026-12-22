@@ -1,6 +1,7 @@
 """Per-chat comparison against the last installed pair of versions."""
 import hashlib
 import sqlite3
+import operation
 from contextlib import closing
 from pathlib import Path
 from snapshot import digest, inventory, read_db, schema
@@ -43,6 +44,7 @@ def signatures(root: Path, files=None):
                     # The order of rows can change after a selective import.
                     rows={}
                     for row in db.execute(f'select thread_id,{fields} from "{quoted}"'):
+                        operation.check()
                         if row[0] in hashes:
                             rows.setdefault(row[0],[]).append(hashlib.sha256(repr(row).encode()).digest())
                     for key,parts in rows.items():

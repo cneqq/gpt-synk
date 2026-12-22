@@ -7,9 +7,11 @@ import uuid
 import zipfile
 from pathlib import Path
 import attachments
+import operation
+import projects
 from profile_paths import Mapper
 from codex_app import stopped
-from snapshot import (inventory, scan, backup, read_db, require, sanitize, check,
+from snapshot import (inventory, scan, backup, read_db, require, sanitize, check, inactive,
                       schema, digest, allowed, plain, DATABASE, SETTINGS)
 
 
@@ -22,6 +24,7 @@ def export(root: Path, output: Path, device="local", *, previous=None, **options
         hidden=set()
         for name in before:
             if name.endswith(".sqlite"):
+                operation.check("Создание копий баз Codex")
                 backup(root/name,stage/name)
         states=list(stage.glob("state_*.sqlite"))
         require(len(states)==1,"Нужна одна распознанная база state")
@@ -29,25 +32,41 @@ def export(root: Path, output: Path, device="local", *, previous=None, **options
             require({"id","archived"}<=schema(db).get("threads",set()),"Неизвестная схема threads")
             if not options.get("archives"):
                 hidden={r[0] for r in db.execute("select id from threads where archived!=0")}
+            hidden.update(inactive(db,options.get("days",0)))
+            included={key for key, in db.execute("select id from threads") if key not in hidden}
+            if options.get("days"):
+                require(included,"За выбранный период нет чатов. Измените фильтр активности.")
+        operation.check("Подготовка чатов и вложений")
         for name in before:
+            operation.check()
             dest=stage/name
             if name.endswith(".sqlite"):
                 sanitize(dest,hidden)
                 continue
             if any(i in name for i in hidden):
                 continue
+            if options.get("days") and name.startswith(("sessions/","archived_sessions/")) and not any(
+                    key in name for key in included):
+                from compression import zstd
+                opener=zstd.open if name.endswith(".zst") else open
+                with opener(root/name,"rb") as stream:
+                    if json.loads(stream.readline()).get("payload",{}).get("id") not in included:
+                        continue
             dest.parent.mkdir(parents=True,exist_ok=True)
             with (root/name).open("rb") as src, dest.open("wb") as out:
                 if name=="session_index.jsonl":
                     for line in src:
-                        if json.loads(line).get("id") not in hidden:
+                        if json.loads(line).get("id") in included:
                             out.write(line)
                 else:
                     require(src.read(16)!=b"SQLite format 3\0","Вложенная база требует отдельного снимка")
                     src.seek(0)
-                    shutil.copyfileobj(src,out)
+                    operation.copy(src,out)
         require(inventory(root,**options)==before,"Данные менялись. Закройте Codex и повторите")
         info=scan(stage,**options)
+        with read_db(states[0]) as db:
+            info["projects_data"]=projects.catalog(db,root/SETTINGS)
+        info["app_version"]=operation.VERSION
         info.pop("databases")
         info.update(version=1,device=device,source=str(root),source_home=str(Path.home()),options=options,
                     files={n:digest(stage/n) for n in before if (stage/n).is_file()})
@@ -56,12 +75,16 @@ def export(root: Path, output: Path, device="local", *, previous=None, **options
         if previous:
             info["previous"]={key:pair for key,pair in previous.items() if key in info["versions"]}
         package=stage/"package"
+        operation.check("Сборка пакета")
         with zipfile.ZipFile(package,"x") as z:
             for n in info["files"]:
-                z.write(stage/n,n)
+                operation.write_file(z,stage/n,n)
             z.writestr("manifest.json",json.dumps(info))
         with zipfile.ZipFile(package) as z:
-            require(z.testzip() is None,"Ошибка проверки пакета")
+            for name in z.namelist():
+                with z.open(name) as stream:
+                    while stream.read(1024*1024):
+                        operation.check()
         package.rename(output)
         return info
 
@@ -92,7 +115,8 @@ def preview(path: Path) -> dict:
 
 
 def install(package: Path, root: Path, mappings: dict, expected: dict, guard=stopped, *,
-            selected=None, confirm_paths=None, copies=None, attachments_only=False) -> Path:
+            selected=None, confirm_paths=None, copies=None, attachments_only=False, projects_only=False,
+            include_files=False) -> Path:
     guard()
     require(root.is_absolute() and root.parent.is_dir() and root.parent!=root,"Проверьте папку назначения")
     if root.exists():
@@ -102,22 +126,31 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
     require(all(Path(p).is_dir() for p in mappings.values()),"Папка проекта не существует")
     with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
         stage=Path(tmp)
+        operation.check("Проверка полученных файлов")
         with zipfile.ZipFile(package) as z:
             m=manifest(z)
             require(m==expected,"Пакет изменился после просмотра")
-            require(sum(i.file_size for i in z.infolist())<shutil.disk_usage(stage).free,"Недостаточно места")
+            if projects_only:
+                m["files"]={n:h for n,h in m["files"].items() if n.startswith("state_")
+                            or (include_files and n.startswith("attachments/"))}
+            require(sum(z.getinfo(n).file_size for n in m["files"])<shutil.disk_usage(stage).free,"Недостаточно места")
             for n,h in m["files"].items():
+                operation.check()
                 p=stage/n
                 p.parent.mkdir(parents=True,exist_ok=True)
                 with z.open(n) as src,p.open("xb") as dst:
-                    shutil.copyfileobj(src,dst)
+                    operation.copy(src,dst)
                 require(digest(p)==h,"Не совпадает SHA-256")
                 if n.endswith(".sqlite"):
                     with read_db(p) as db:
                         check(db)
+        state=next(stage.glob("state_*.sqlite"))
+        if "projects_data" not in m:
+            with read_db(state) as db:
+                m["projects_data"]=projects.catalog(db)
         mapper=Mapper(m,root,mappings)
         guard()
-        if not attachments_only:
+        if not attachments_only and not projects_only:
             for p in root.glob("*.sqlite"):
                 if DATABASE.fullmatch(p.name):
                     require(p.name in m["files"],"Несовместимый набор версий баз")
@@ -131,20 +164,29 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
             if not attachments_only and n.endswith(".sqlite") and p.exists():
                 with read_db(p) as db,read_db(stage/n) as incoming:
                     require(schema(db)==schema(incoming),"Схемы баз различаются")
-        conflicts=attachments.prepare(stage,root,m,selected,mapper,attachments_only)
-        if attachments_only:
+        operation.check("Сопоставление проектов и вложений")
+        conflicts=attachments.prepare(stage,root,m,selected,mapper,attachments_only or projects_only)
+        if projects_only:
+            require((root/state.name).is_file() and m["projects_data"],"Нет совместимых данных проектов")
+            state.unlink()
+            backup(root/state.name,state)
+            m["files"]={n:h for n,h in m["files"].items() if n.startswith("attachments/") or n==state.name}
+        elif attachments_only:
             m["files"]={n:h for n,h in m["files"].items() if n.startswith("attachments/")}
         else:
             mapper.remap(stage)
-        if selected is not None and not attachments_only:
+        if selected is not None and not attachments_only and not projects_only:
             from selection import merge
             m["files"]=merge(stage,root,m["files"],selected)
+        if not attachments_only:
+            projects.apply(stage,root,m,mapper,selected)
         names=[n+s for n in m["files"] for s in
                (("", "-wal","-shm","-journal") if n.endswith(".sqlite") else ("",))]
         warnings=mapper.verify(stage,m["files"])
         if warnings and confirm_paths is not None:
             require(confirm_paths(warnings),"Перенос отменён. Файлы профиля не изменены.")
         verified={n:digest(stage/n) for n in m["files"]}
+        operation.check("Резервное копирование")
         guard()
         root.mkdir(exist_ok=True)
         folder=root.parent/"CodexTransfer-Backups"
@@ -173,15 +215,18 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
                     require(digest(dest)==digest(p),"Ошибка резервной копии")
                 if n in m["files"]:
                     original.append(n)
+        operation.check("Установка и проверка данных")
+        guard()
         journal=save/"restore.json"
         journal.write_text(json.dumps(dict(root=str(root),original=original,files=names,
             attachment_copies=conflicts,hashes={n:digest(save/n) for n in original})),encoding="utf8")
-        guard()
         try:
             for n in names:
+                operation.check()
                 if n not in m["files"]:
                     (root/n).unlink(missing_ok=True)
             for n in m["files"]:
+                operation.check()
                 p=root/n
                 p.parent.mkdir(parents=True,exist_ok=True)
                 (stage/n).replace(p)
@@ -190,9 +235,11 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
                 if n.endswith(".sqlite"):
                     with read_db(root/n) as db:
                         check(db)
+            operation.check()
             journal.rename(save/"complete.json")
         except Exception:
-            restore(journal,guard)
+            with operation.scope():
+                restore(journal,guard)
             raise
         if copies is not None:
             copies.update(conflicts)

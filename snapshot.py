@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import time
+import operation
 from contextlib import closing
 from pathlib import Path
 
@@ -18,8 +19,12 @@ def require(ok, message: str) -> None:
 
 
 def digest(path: Path) -> str:
+    h=hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk:=stream.read(1024*1024):
+            operation.check()
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def read_db(path: Path):
@@ -42,6 +47,7 @@ def check(db: sqlite3.Connection) -> None:
 def backup(source: Path, target: Path) -> None:
     deadline = time.monotonic()+180
     def progress(status, remaining, total):
+        operation.check()
         if time.monotonic()>deadline:
             raise TimeoutError("База занята или слишком долго меняется")
     with read_db(source) as src, closing(sqlite3.connect(target)) as dst:
@@ -65,12 +71,13 @@ def allowed(name: str) -> bool:
             and not parts[-1].lower().startswith((".env","auth.json","id_rsa","id_ed25519")))
 
 
-def inventory(root: Path, archives=False, attachments=True, settings=False) -> dict:
+def inventory(root: Path, archives=False, attachments=True, settings=False, days=0) -> dict:
     require(root.is_dir(), "Папка Codex не найдена")
     plain(root)
     files = {}
     def visit(folder):
         for p in folder.iterdir():
+            operation.check()
             name = p.relative_to(root).as_posix()
             if folder==root:
                 if name=="archived_sessions" and not archives or name=="attachments" and not attachments:
@@ -94,6 +101,19 @@ def inventory(root: Path, archives=False, attachments=True, settings=False) -> d
     return files
 
 
+def inactive(db,days):
+    if not days:
+        return set()
+    cols=schema(db)["threads"]
+    fields=[key+("/1000.0" if key.endswith("_ms") else "") for key in
+            ("updated_at_ms","updated_at","created_at_ms","created_at") if key in cols]
+    require(fields,"В базе нет даты активности. Отключите фильтр чатов.")
+    cutoff=time.time()-abs(days)*86400
+    stamp="coalesce("+",".join(fields)+",0)"
+    return {k for k,t in db.execute("select id,"+stamp+" from threads")
+            if not t or (t<cutoff if days>0 else t>=cutoff)}
+
+
 def scan(root: Path, **options) -> dict:
     files=inventory(root,**options)
     chats=0
@@ -112,7 +132,8 @@ def scan(root: Path, **options) -> dict:
                 projects+=db.execute("select count(*) from projects").fetchone()[0]
             if cols:
                 where=" where archived=0" if "archived" in cols and not options.get("archives") else ""
-                chats+=db.execute("select count(*) from threads"+where).fetchone()[0]
+                excluded=inactive(db,options.get("days",0))
+                chats+=sum(key not in excluded for key, in db.execute("select id from threads"+where))
                 if "cwd" in cols:
                     roots.update(r[0] for r in db.execute("select distinct cwd from threads"+where) if r[0])
             if "path" in tables.get("project_roots",set()):

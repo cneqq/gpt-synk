@@ -114,13 +114,20 @@ def pair(server,host,port,device,confirm,stop,ready):
             udp.join(1)
 
 
-def locate(data,port,ctx):
+def locate(data,port,ctx,version_check=None):
     # Discovery is only a hint. Authenticate before requesting a snapshot.
     def valid(host):
         try:
             if network.local(host):
                 with socket.create_connection((host,port),2) as raw,ctx.wrap_socket(raw) as sock:
-                    network.send(sock,{"probe":True})
+                    network.send(sock,{"probe":True,"version":network.VERSION})
+                    if version_check:
+                        try:
+                            with sock.makefile("rb") as stream:
+                                version=network.receive(stream).get("version")
+                        except (ConnectionError,TimeoutError):
+                            version=None
+                        version_check(version)
                     return True
         except (OSError,ValueError):
             pass

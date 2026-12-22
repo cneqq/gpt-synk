@@ -100,10 +100,11 @@ def pairing(sock):
     return hashlib.sha256(sock.get_channel_binding()).hexdigest()[:10]
 
 
-def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT):
-    ctx,pin=identity()
-    size=path.stat().st_size
-    sha=digest(path)
+def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT, *, trusted=None, prepare=None):
+    ctx,pin=(trusted,"") if trusted else identity()
+    if not trusted:
+        size=path.stat().st_size
+        sha=digest(path)
     token=secrets.token_hex(32)
     paired=False
     with socket.socket() as listener:
@@ -126,12 +127,32 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                         raw.settimeout(8)
                         with ctx.wrap_socket(raw,server_side=True) as sock, sock.makefile("rb") as stream:
                             hello=receive(stream)
+                            if trusted and hello.get("probe"):
+                                continue
+                            if trusted and not hello.get("token"):
+                                if stop.is_set():
+                                    break
+                                paired=False
+                                token=secrets.token_hex(32)
+                                path.unlink(missing_ok=True)
+                                try:
+                                    prepare(path)
+                                    size=path.stat().st_size
+                                    sha=digest(path)
+                                except Exception as exc:
+                                    send(sock,{"error":str(exc) if isinstance(exc,(ValueError,RuntimeError))
+                                               else "Не удалось создать снимок на другом ПК"})
+                                    continue
+                                if stop.is_set():
+                                    break
+                            elif trusted and not paired:
+                                continue
                             if paired and not secrets.compare_digest(hello.get("token",""),token):
                                 continue
                             sock.settimeout(180)
                             send(sock,dict(name=socket.gethostname(),size=size,sha=sha))
                             if not paired:
-                                if not confirm(host,hello["name"],size,pairing(sock)):
+                                if not trusted and not confirm(host,hello["name"],size,pairing(sock)):
                                     continue
                                 if receive(stream)!="accept":
                                     continue
@@ -141,7 +162,10 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                                 while not stop.is_set():
                                     offset=receive(stream)
                                     if offset=="done":
-                                        return
+                                        if not trusted:
+                                            return
+                                        paired=False
+                                        break
                                     if offset=="pause":
                                         continue
                                     require(type(offset)==int and 0<=offset<size,"Неверное смещение")
@@ -149,19 +173,23 @@ def serve(path: Path, ready, confirm, stop: threading.Event, progress, port=PORT
                                     data=f.read(BLOCK)
                                     sock.sendall(hashlib.sha256(data).digest()+data)
                                     progress(offset+len(data),size)
+                            if trusted and not paired:
+                                path.unlink(missing_ok=True)
                 except (OSError,ValueError,TypeError,KeyError,AttributeError):
                     continue
-            raise InterruptedError("Передача остановлена")
+            if not trusted:
+                raise InterruptedError("Передача остановлена")
         finally:
             stop.set()
             udp.join(1)
 
 
-def download(host: str, code: str, path: Path, confirm, stop, pause, progress, port=PORT):
-    require(local(host) and len(code)==12,"Проверьте локальный IPv4 и код")
-    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname=False
-    ctx.verify_mode=ssl.CERT_NONE
+def download(host: str, code: str, path: Path, confirm, stop, pause, progress, port=PORT, *, trusted=None):
+    require(local(host) and (trusted or len(code)==12),"Проверьте локальный IPv4 и код")
+    ctx=trusted or ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if not trusted:
+        ctx.check_hostname=False
+        ctx.verify_mode=ssl.CERT_NONE
     token=""
     failures=0
     partial=path.with_suffix(".partial")
@@ -170,13 +198,15 @@ def download(host: str, code: str, path: Path, confirm, stop, pause, progress, p
             try:
                 with socket.create_connection((host,port),8) as raw,ctx.wrap_socket(raw) as sock, sock.makefile("rb") as stream:
                     pin=hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
-                    require(secrets.compare_digest(pin[:12],code.lower()),"Неверный код устройства")
-                    sock.settimeout(180)
+                    require(trusted or secrets.compare_digest(pin[:12],code.lower()),"Неверный код устройства")
+                    sock.settimeout(600 if trusted else 180)
                     send(sock,dict(name=socket.gethostname(),token=token))
                     meta=receive(stream)
+                    if "error" in meta:
+                        raise RuntimeError("Другой ПК. "+meta["error"])
                     size=meta["size"]
                     if not token:
-                        require(confirm(host,meta["name"],size,pairing(sock)),"Подключение отменено")
+                        require(trusted or confirm(host,meta["name"],size,pairing(sock)),"Подключение отменено")
                         send(sock,"accept")
                         sha=meta["sha"]
                     require(meta["sha"]==sha,"Снимок изменился")

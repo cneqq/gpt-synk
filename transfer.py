@@ -20,7 +20,7 @@ def stopped() -> None:
             raise RuntimeError("Закройте Codex и его процессы перед установкой")
 
 
-def export(root: Path, output: Path, device="local", **options) -> dict:
+def export(root: Path, output: Path, device="local", *, previous=None, **options) -> dict:
     root=root.resolve()
     require(not output.resolve().is_relative_to(root), "Сохраните пакет вне Codex")
     before=inventory(root,**options)
@@ -58,6 +58,10 @@ def export(root: Path, output: Path, device="local", **options) -> dict:
         info.pop("databases")
         info.update(version=1,device=device,source=str(root),options=options,
                     files={n:digest(stage/n) for n in before if (stage/n).is_file()})
+        import versions
+        info["versions"]=versions.signatures(stage,info["files"])
+        if previous:
+            info["previous"]={key:pair for key,pair in previous.items() if key in info["versions"]}
         package=stage/"package"
         with zipfile.ZipFile(package,"x") as z:
             for n in info["files"]:

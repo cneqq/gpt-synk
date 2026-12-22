@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QPushButton, QSpinBox, QStackedWidget,
     QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 import network
+import devices
+import versions
 import snapshot
 import transfer
 from selection import choices
@@ -55,6 +57,7 @@ class Bridge(QObject):
     alert=Signal(str)
     progress=Signal(int,str)
     question=Signal(object)
+    service=Signal(str)
 
 
 class Paths(QDialog):
@@ -103,26 +106,37 @@ class ChatChoices(QDialog):
         search=QLineEdit()
         search.setPlaceholderText("Поиск по названию или идентификатору")
         layout.addWidget(search)
-        self.items=sorted(items,key=lambda item:not item[2])
+        self.items=[tuple(r) if len(r)==4 else (*r,versions.UNKNOWN if r[2] else versions.NEW) for r in items]
+        count=sum(r[3]==versions.CONFLICT for r in self.items)
+        if count:
+            warning=QLabel("Конфликт — чат изменён на обоих ПК. Выберите версию." if count==1 else
+                           f"Конфликтов — {count}. Эти чаты изменены на обоих ПК. Выберите версию для каждого.")
+            warning.setStyleSheet("color:#ffc079;font-weight:600")
+            layout.insertWidget(0,warning)
         self.fields={}
         table=QTableWidget(len(items),3)
-        table.setHorizontalHeaderLabels(["Чат","На этом ПК","Действие"])
+        table.setHorizontalHeaderLabels(["Чат","Состояние","Действие"])
         table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
-        table.setColumnWidth(1,145)
+        table.setColumnWidth(1,205)
         table.setColumnWidth(2,155)
         table.setEditTriggers(QTableWidget.NoEditTriggers)
-        for i,(key,title,exists) in enumerate(self.items):
+        for i,(key,title,exists,status) in enumerate(self.items):
             item=QTableWidgetItem(f"{title}   ·   {key[:8]}")
             item.setToolTip(key)
             table.setItem(i,0,item)
-            table.setItem(i,1,QTableWidgetItem("Есть версия" if exists else "Новый"))
+            state=QTableWidgetItem(status)
+            if status==versions.CONFLICT:
+                from PySide6.QtGui import QColor
+                state.setForeground(QColor("#ffc079"))
+                state.setToolTip("Чат изменён на обоих ПК после синхронизации")
+            table.setItem(i,1,state)
             field=QComboBox()
             field.addItems(["Пропустить","Обновить"])
-            field.setCurrentIndex(0 if exists else 1)
+            field.setCurrentIndex(int(status in (versions.NEW,versions.REMOTE)))
             self.fields[key]=field
             table.setCellWidget(i,2,field)
         def filter_rows(text):
-            for i,(key,title,_) in enumerate(self.items):
+            for i,(key,title,_,_) in enumerate(self.items):
                 table.setRowHidden(i,text.casefold() not in (title+" "+key).casefold())
         search.textChanged.connect(filter_rows)
         layout.addWidget(table)
@@ -140,9 +154,13 @@ class ChatChoices(QDialog):
 class Window(QMainWindow):
     def __init__(self,home=HOME):
         super().__init__()
-        self.setWindowTitle("Codex Transfer   ·   0.1.1")
+        self.setWindowTitle("Codex Transfer   ·   0.2.0")
         self.resize(1010,690)
         self.history=History(home)
+        self.trust=home/"device.dpapi"
+        self.peer=None
+        self.service_stop=None
+        self.profile_lock=threading.Lock()
         self.cfg=QSettings(str(home/"preferences.ini"),QSettings.IniFormat)
         self.bus=Bridge()
         self.bus.done.connect(self.finish)
@@ -177,6 +195,16 @@ class Window(QMainWindow):
         layout.addWidget(self.bar)
 
         page=self.page("Главная")
+        self.link=QLabel()
+        self.link.setTextFormat(Qt.PlainText)
+        self.link.setWordWrap(True)
+        page.addWidget(self.link)
+        self.bus.service.connect(self.link.setText)
+        self.old=button("Это старое устройство",lambda:self.pair(True))
+        self.new=button("Это новое устройство",lambda:self.pair(False))
+        self.sync=button("Синхронизировать на этот ПК",self.synchronize)
+        self.forget=button("Удалить сопряжение",self.unpair)
+        page.addLayout(row(self.old,self.new,self.sync,self.forget))
         self.facts=QTextBrowser()
         page.addWidget(self.facts)
         page.addLayout(row(button("Обновить",self.refresh),button("Создать пакет",self.save),
@@ -198,7 +226,7 @@ class Window(QMainWindow):
         self.log=QTextBrowser()
         page.addWidget(QLabel(f"{socket.gethostname()}   ·   {self.history.id[:10]}"))
         page.addWidget(self.log)
-        page.addLayout(row(button("Предложить снимок",self.share),button("Синхронизировать",self.pull),
+        page.addLayout(row(button("Предложить снимок",self.share),button("Синхронизировать",self.synchronize),
                            button("Разобрать пакет",self.open_package)))
         page.addWidget(button("Открыть полученные пакеты",lambda: os.startfile(home)))
         page.addWidget(button("Восстановить резервную копию",self.recover))
@@ -229,7 +257,7 @@ class Window(QMainWindow):
         self.interval.setValue(self.cfg.value("interval",0,type=int))
         form.addRow("Предлагать снимок каждые N минут",self.interval)
         page.addLayout(form)
-        page.addWidget(QLabel("Подключение и установка всегда требуют подтверждения."))
+        page.addWidget(QLabel("Сопряжённый ПК может запрашивать снимки, пока приложение открыто."))
         page.addWidget(button("Сохранить и проверить",self.configure))
         page.addStretch()
         self.timer=QTimer(self)
@@ -258,16 +286,150 @@ class Window(QMainWindow):
         if not self.path.text().strip() or not Path(self.path.text()).is_absolute():
             self.error("Укажите полный путь")
             return
-        self.root=Path(self.path.text())
+        target=Path(self.path.text())
+        if self.peer and target!=self.root:
+            if not ask(self,"Смена профиля","При смене профиля будет удалено сопряжение. Продолжить?"):
+                return
+            self.service_stop.set()
+            self.trust.unlink(missing_ok=True)
+        self.root=target
         self.opts={k:v.isChecked() for k,v in self.options.items()}
         self.number=self.port.value()
+        self.pair_port=self.number+1 if self.number<65535 else 65534
         for k,v in dict(self.opts,root=str(self.root),port=self.number,interval=self.interval.value()).items():
             self.cfg.setValue(k,v)
         self.timer.stop()
         if self.interval.value():
             self.timer.start(self.interval.value()*60000)
         self.menu.setCurrentRow(0)
+        self.listen()
         self.refresh()
+
+    def listen(self):
+        if self.service_stop:
+            self.service_stop.set()
+        try:
+            self.peer=devices.load(self.trust)
+            if self.peer and self.peer.get("root")!=str(self.root):
+                self.peer=None
+        except Exception:
+            self.peer=None
+            self.link.setText("Сопряжение недоступно. Выполните его заново.")
+        for b in (self.old,self.new):
+            b.setVisible(not self.peer)
+        for b in (self.sync,self.forget):
+            b.setVisible(bool(self.peer))
+        if not self.peer:
+            self.link.setText("Первый перенос по Wi-Fi  ·  Выберите роль на каждом ПК в одной сети"
+                              if not self.trust.exists() else "Сопряжение недоступно. Выполните его заново.")
+            return
+        data=self.peer
+        root,opts,port=self.root,self.opts,self.pair_port
+        stop=self.service_stop=threading.Event()
+        name=data["peer"]["name"]
+        self.sync.setText("Синхронизировать на этот ПК" if any(root.glob("state_*.sqlite"))
+                          else "Перенести данные на этот ПК")
+        home,device=self.history.home,self.history.id
+        self.link.setText(f"Сопряжено с {name}  ·  Приём запросов")
+        def prepare(path):
+            if not self.profile_lock.acquire(False):
+                raise RuntimeError("Идёт установка данных. Повторите позже.")
+            try:
+                transfer.stopped()
+                self.bus.service.emit(f"{name} запрашивает снимок  ·  Подготовка")
+                previous=versions.baseline(home,root,data["peer"]["device"])
+                transfer.export(root,path,device,previous=previous,**opts)
+                transfer.stopped()
+            finally:
+                self.profile_lock.release()
+                if not stop.is_set():
+                    self.bus.service.emit(f"Сопряжено с {name}  ·  Приём запросов")
+        def serve():
+            path=home/(uuid.uuid4().hex+".outgoing")
+            try:
+                ctx=devices.context(data,True)
+                for retry in range(5):
+                    try:
+                        network.serve(path,lambda _:None,None,stop,lambda *_:None,port,
+                                      trusted=ctx,prepare=prepare)
+                        break
+                    except OSError:
+                        if retry==4 or stop.wait(.4):
+                            raise
+            except Exception:
+                if self.service_stop is stop:
+                    self.bus.service.emit("Не удалось запустить приём запросов. Проверьте порт и перезапустите приложение.")
+            finally:
+                path.unlink(missing_ok=True)
+        threading.Thread(target=serve,daemon=True).start()
+
+    def unpair(self):
+        if ask(self,"Удалить сопряжение","Отключить доступ этого ПК к снимкам и удалить ключ сопряжения?"):
+            self.service_stop.set()
+            self.trust.unlink(missing_ok=True)
+            self.listen()
+
+    def pair(self,server):
+        port=self.pair_port
+        def found(peers):
+            choices=[f"{ip}   {name}" for ip,name in peers.items()]
+            if len(choices)==1:
+                connect(choices[0].split()[0])
+                return
+            host,ok=QInputDialog.getItem(self,"Старое устройство","Выберите устройство или введите IPv4",
+                                         choices,0,True)
+            if ok and host.strip():
+                connect(host.split()[0])
+        def confirm(host,name,key):
+            event=threading.Event()
+            result=[]
+            self.bus.question.emit((event,result,f"{name}  ·  {host}\nНомер сопряжения   {key}\n\n"
+                "Сверьте номер на обоих ПК. После подтверждения каждый из них сможет запрашивать "
+                "историю другого, пока приложение открыто. Разрешить доступ?"))
+            event.wait()
+            return result[0] and not self.stop.is_set()
+        def ready():
+            ips=", ".join(str(a.ip) for a in network.interfaces() if not a.ip.is_loopback)
+            self.bus.progress.emit(-1,f"На втором ПК нажмите «Это новое устройство»   ·   {ips}")
+        def paired(data):
+            data["role"]="old" if server else "new"
+            data["root"]=str(self.root)
+            devices.store(self.trust,data)
+            self.listen()
+            self.report(100,"Сопряжение сохранено. Запустите синхронизацию на принимающем ПК.")
+        def connect(host):
+            self.run("Сопряжение",lambda:devices.pair(server,host,port,self.history.id,confirm,
+                                                     self.stop,ready),paired,True)
+        if server:
+            connect("")
+        else:
+            self.run("Поиск старого ПК в локальной сети",lambda:network.discover(port),found)
+
+    def synchronize(self):
+        if not self.peer:
+            self.menu.setCurrentRow(0)
+            self.report(0,"Сначала выберите роль на обоих компьютерах")
+            return
+        path=self.history.home/(uuid.uuid4().hex+".ctx")
+        data=self.peer
+        def work():
+            transfer.stopped()
+            ctx=devices.context(data,False)
+            host=devices.locate(data,self.pair_port,ctx)
+            self.bus.progress.emit(-1,"Подготовка снимка на другом ПК")
+            try:
+                network.download(host,"",path,None,self.stop,self.pause,self.progress,
+                                 self.pair_port,trusted=ctx)
+                snapshot.require(transfer.preview(path)["device"]==data["peer"]["device"],
+                                 "Идентификатор устройства изменился")
+            finally:
+                path.with_suffix(".partial").unlink(missing_ok=True)
+            return host
+        def received(host):
+            data["host"]=host
+            devices.store(self.trust,data)
+            self.review(path,True)
+        self.run("Поиск сопряжённого ПК",work,received,True,True)
 
     def schedule(self):
         if not self.busy and not QApplication.activeModalWidget() and self.root.is_dir():
@@ -396,7 +558,10 @@ class Window(QMainWindow):
         value,ok=QInputDialog.getItem(self,"Восстановление","Состояние до импорта",list(choices),0,False)
         if ok and ask(self,"Откат",f"Вернуть файлы к состоянию до импорта в {self.root}? "
                        "Для прерванного импорта незавершённые изменения будут отменены."):
-            self.run("Восстановление",lambda:transfer.restore(choices[value]),lambda _:self.refresh())
+            def rollback():
+                with self.profile_lock:
+                    transfer.restore(choices[value])
+            self.run("Восстановление",rollback,lambda _:self.refresh())
 
     def search(self):
         def found(peers):
@@ -437,25 +602,39 @@ class Window(QMainWindow):
                 path.with_suffix(".partial").unlink(missing_ok=True)
         self.run("Соединение",work,lambda _:self.review(path),True,True)
 
-    def review(self,path):
+    def review(self,path,trusted=False):
         def show(result):
-            meta,current,items=result
+            meta,current,items,previous=result
             delta,conflicts=self.history.compare(self.root,meta,current)
+            if items is not None:
+                conflicts=[title for _,title,_,status in items if status==versions.CONFLICT]
             self.history.record(self.root,meta,path,"Получено",current,conflicts)
             self.recent()
             self.menu.setCurrentRow(2)
-            if not items and any(n.startswith("state_") for n in current):
+            if items==[]:
+                self.report(100,"Чаты совпадают. Изменений нет.")
+                return
+            if items is None and any(n.startswith("state_") for n in current):
                 self.report(0,"Нет чатов для сравнения или не совпадает версия базы. Профиль не изменён.")
                 return
             if not delta and not items:
                 self.report(100,"У отправителя нет изменений. Локальная версия сохранена.")
                 return
             selected=None
+            saved=dict(self.history.db.execute("select old,new from paths"))
+            mappings={old:saved[old] for old in meta["roots"] if saved.get(old)}
+            automatic=(trusted and previous and items and
+                       all(r[3] in (versions.NEW,versions.REMOTE) for r in items) and
+                       all(old in saved for old in meta["roots"]) and
+                       all(Path(p).is_dir() for p in mappings.values()))
             if items:
-                dialog=ChatChoices(self,items)
-                if not dialog.exec():
-                    return
-                selected=dialog.selected()
+                if automatic:
+                    selected={r[0] for r in items}
+                else:
+                    dialog=ChatChoices(self,items)
+                    if not dialog.exec():
+                        return
+                    selected=dialog.selected()
                 if not selected:
                     self.report(100,"Все чаты пропущены. Профиль не изменён.")
                     return
@@ -468,22 +647,29 @@ class Window(QMainWindow):
                 prompt=(f"Обновить чатов — {len(selected)}. Пропустить — {len(items)-len(selected)}.\n"
                         f"Профиль {self.root}\nСуществующие версии выбранных чатов будут заменены "
                         "после резервного копирования. Общие настройки останутся местными.")
-            if not ask(self,"Сравнение версий",prompt):
+            if not automatic and not ask(self,"Сравнение версий",prompt):
                 return
-            mappings={}
-            if meta["roots"]:
+            if meta["roots"] and not automatic:
                 dlg=Paths(self,meta["roots"])
                 if not dlg.exec():
                     return
                 mappings={old:f.text() for old,f in dlg.fields.items() if f.text()}
             def apply():
-                transfer.stopped()
-                snapshot.require(fingerprints(self.root)==current,"Профиль изменился. Откройте пакет заново")
-                save=transfer.install(path,self.root,mappings,meta,selected=selected)
-                return save,fingerprints(self.root)
+                with self.profile_lock:
+                    transfer.stopped()
+                    snapshot.require(fingerprints(self.root)==current,"Профиль изменился. Откройте пакет заново")
+                    save=transfer.install(path,self.root,mappings,meta,selected=selected)
+                    after=fingerprints(self.root)
+                    local=versions.signatures(self.root,after)
+                    updates={k:(local[k],v) for k,v in meta.get("versions",{}).items()
+                             if k in local and (selected is None or k in selected)}
+                    versions.baseline(self.history.home,self.root,meta["device"],updates)
+                    return save,after
             def complete(result):
                 save,after=result
-                self.history.db.executemany("insert or replace into paths values(?,?)",mappings.items())
+                self.sync.setText("Синхронизировать на этот ПК")
+                self.history.db.executemany("insert or replace into paths values(?,?)",
+                    [(old,mappings.get(old,"")) for old in meta["roots"]])
                 kind="Импорт" if selected is None else f"Обновлено чатов — {len(selected)}"
                 self.history.record(self.root,meta,save,kind,after,[])
                 self.recent()
@@ -491,7 +677,16 @@ class Window(QMainWindow):
             self.run("Проверка, резервирование и установка",apply,complete)
         def compare():
             meta=transfer.preview(path)
-            return meta,fingerprints(self.root),choices(path,self.root,meta)
+            current=fingerprints(self.root)
+            rows=choices(path,self.root,meta)
+            previous=versions.baseline(self.history.home,self.root,meta["device"])
+            if not rows:
+                return meta,current,None,previous
+            here=versions.signatures(self.root,current)
+            items=versions.compare(rows,here,meta,previous)
+            equal={k:(v,v) for k,v in here.items() if meta.get("versions",{}).get(k)==v}
+            versions.baseline(self.history.home,self.root,meta["device"],equal)
+            return meta,current,items,previous
         self.run("Сравнение снимков",compare,show)
 
     def closeEvent(self,event):
@@ -499,6 +694,8 @@ class Window(QMainWindow):
             event.ignore()
             self.status.setText("Дождитесь завершения операции или остановите передачу")
         else:
+            if self.service_stop:
+                self.service_stop.set()
             self.history.db.close()
             event.accept()
 

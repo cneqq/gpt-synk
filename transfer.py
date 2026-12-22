@@ -63,9 +63,12 @@ def export(root: Path, output: Path, device="local", *, previous=None, **options
                     src.seek(0)
                     operation.copy(src,out)
         require(inventory(root,**options)==before,"Данные менялись. Закройте Codex и повторите")
-        info=scan(stage,**options)
         with read_db(states[0]) as db:
-            info["projects_data"]=projects.catalog(db,root/SETTINGS)
+            records=projects.catalog(db,root/SETTINGS)
+        if options.get("days"):
+            records=projects.restrict_period(states[0],stage/SETTINGS,records,included)
+        info=scan(stage,**dict(options,days=0))
+        info["projects_data"]=records
         info["app_version"]=operation.VERSION
         info.pop("databases")
         info.update(version=1,device=device,source=str(root),source_home=str(Path.home()),options=options,
@@ -148,6 +151,10 @@ def install(package: Path, root: Path, mappings: dict, expected: dict, guard=sto
         if "projects_data" not in m:
             with read_db(state) as db:
                 m["projects_data"]=projects.catalog(db)
+        if m.get("options",{}).get("days") and m.get("app_version")=="0.3.0":
+            with read_db(state) as db:
+                included={k for k, in db.execute("select id from threads")}
+            m["projects_data"]=projects.restrict_period(state,stage/SETTINGS,m["projects_data"],included)
         mapper=Mapper(m,root,mappings)
         guard()
         if not attachments_only and not projects_only:

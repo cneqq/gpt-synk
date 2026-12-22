@@ -6,7 +6,49 @@ import uuid
 from contextlib import closing
 from pathlib import PureWindowsPath
 from profile_paths import clean
-from snapshot import SETTINGS, backup, check, plain, read_db, schema
+from snapshot import SETTINGS, backup, check, plain, read_db, schema, require
+
+
+class ProjectIndex:
+    """Resolve incoming roots against the destination before inserting any chat."""
+    def __init__(self,db):
+        self.ids={r[0] for r in db.execute("select id from main.projects")}
+        self.paths={}
+        for pid,path in db.execute("select project_id,path from main.project_roots"):
+            self.paths.setdefault(pid,[]).append(path)
+        self.matches={}
+        for pid,paths in self.paths.items():
+            self.matches.setdefault(identity(paths),set()).add(pid)
+
+    def resolve(self,incoming,paths):
+        key=identity(paths)
+        matches=self.matches.get(key,set()) if key else set()
+        if incoming in matches:
+            return incoming
+        require(len(matches)<=1,"Несколько местных проектов используют одинаковые папки. Проверьте проекты.")
+        if matches:
+            return next(iter(matches))
+        pid=incoming if incoming not in self.ids else str(uuid.uuid4())
+        self.ids.add(pid)
+        self.matches.setdefault(key,set()).add(pid)
+        return pid
+
+
+def merge_ids(db,tables):
+    index=ProjectIndex(db)
+    mapping={}
+    for source, in db.execute("select distinct project_id from src.threads "
+                              "where id in chosen and project_id is not null"):
+        paths=[r[0] for r in db.execute("select path from src.project_roots where project_id=?",(source,))]
+        target=index.resolve(source,paths)
+        mapping[source]=target
+        if db.execute("select 1 from main.projects where id=?",(target,)).fetchone():
+            continue
+        for table,field in (("projects","id"),("project_roots","project_id")):
+            cols="".join(',"'+c.replace('"','""')+'"' for c in sorted(tables[table]-{field}))
+            db.execute(f"insert into main.{table}({field}{cols}) select ?{cols} from src.{table} "
+                       f"where {field}=?",(target,source))
+    return mapping
 
 
 def norm(path):
@@ -62,6 +104,51 @@ def catalog(db,settings=None):
     return list(data.values())
 
 
+def restrict_period(state,settings,records,included):
+    """Filter only staged copies, including packages from 0.3.0."""
+    records=[p for p in records if included.intersection(p["threads"])]
+    with closing(sqlite3.connect(state)) as db:
+        db.execute("pragma trusted_schema=off")
+        db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER,False)
+        tables=schema(db)
+        if not {"projects","project_roots"}<=tables.keys():
+            return records
+        db.execute("create temp table retained(id text primary key)")
+        db.executemany("insert or ignore into retained values(?)",[(p["id"],) for p in records])
+        if "project_id" in tables["threads"]:
+            db.execute("insert or ignore into retained select project_id from threads where project_id is not null")
+        for table in ("project_idempotency_keys","project_roots"):
+            if "project_id" in tables.get(table,set()):
+                db.execute(f"delete from {table} where project_id not in retained")
+        db.execute("delete from projects where id not in retained")
+        db.commit()
+        check(db)
+    if not settings.is_file():
+        return records
+    with closing(sqlite3.connect(settings)) as db:
+        db.execute("pragma trusted_schema=off")
+        db.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER,False)
+        if not {"scope","key","value"}<=schema(db).get("settings",set()):
+            return records
+        roots={identity(p["roots"]) for p in records}
+        local={k:v for k,v in setting(db,"local-projects",{}).items()
+               if identity(v.get("rootPaths",[])) in roots}
+        map_key="app-server-project-id-by-legacy-project-id-by-host"
+        maps=setting(db,map_key,{})
+        for host,values in maps.items():
+            if isinstance(values,dict):
+                maps[host]={k:v for k,v in values.items() if k in local}
+        values={"local-projects":local,"project-order":[k for k in setting(db,"project-order",[]) if k in local],
+                map_key:maps}
+        for key in ("thread-project-assignments","thread-project-membership-host-ids"):
+            values[key]={k:v for k,v in setting(db,key,{}).items() if k in included}
+        for key,value in values.items():
+            db.execute("update settings set value=? where scope='global' and key=?",(json.dumps(value),key))
+        db.commit()
+        check(db)
+    return records
+
+
 def pending(root,meta,mapper):
     incoming=meta.get("projects_data",[])
     if not incoming:
@@ -71,6 +158,10 @@ def pending(root,meta,mapper):
         return False
     with read_db(state) as db:
         existing=catalog(db)
+        if "project_id" in schema(db).get("threads",set()):
+            missing={k for k, in db.execute("select id from threads where project_id is null")}
+            if any(missing.intersection(p["threads"]) for p in incoming):
+                return True
     names={identity(p["roots"]):p["name"] for p in existing}
     global_path=root/SETTINGS
     if global_path.is_file():
@@ -98,18 +189,19 @@ def apply(stage,root,meta,mapper,selected):
         tables=schema(db)
         if not {"projects","project_roots"}<=tables.keys():
             return
-        groups={}
-        for pid,r in db.execute("select project_id,path from project_roots"):
-            groups.setdefault(pid,[]).append(r)
-        matches={identity(paths,mapper):pid for pid,paths in groups.items()}
+        index=ProjectIndex(db)
         known={row[0] for row in db.execute("select id from threads")}
         for p in projects:
             paths=[mapper.translate(r) for r in p["roots"]]
             keys=set(p["threads"])&known
+            if selected:
+                keys.intersection_update(selected)
+                if not keys:
+                    continue
             if not paths or not p["name"]:
                 continue
-            pid=matches.get(identity(paths),p["id"])
-            roots=set(identity(groups.get(pid,[]),mapper))
+            pid=index.resolve(p["id"],paths)
+            roots=set(identity(index.paths.get(pid,[])))
             if not db.execute("select 1 from projects where id=?",(pid,)).fetchone():
                 values=dict(id=pid,name=p["name"],position=db.execute("select count(*) from projects").fetchone()[0],
                             created_at_ms=now,updated_at_ms=now,metadata="{}")
@@ -118,10 +210,6 @@ def apply(stage,root,meta,mapper,selected):
                            [values[k] for k in cols])
             else:
                 db.execute("update projects set name=? where id=?",(p["name"],pid))
-            for old, in db.execute("select path from project_roots where project_id=?",(pid,)).fetchall():
-                new=mapper.translate(old)
-                if new!=old:
-                    db.execute("update project_roots set path=? where project_id=? and path=?",(new,pid,old))
             for path in paths:
                 if norm(path) in roots:
                     continue
@@ -131,6 +219,11 @@ def apply(stage,root,meta,mapper,selected):
                 else:
                     db.execute("insert into project_roots(project_id,path) values(?,?)",(pid,path))
                 roots.add(norm(path))
+            index.paths[pid]=paths
+            if "project_id" in tables["threads"]:
+                db.executemany("update threads set project_id=? where id=? and project_id is null",
+                               [(pid,key) for key in keys])
+                keys={k for k, in db.execute("select id from threads where project_id=?",(pid,)) if k in keys}
             records.append((pid,p["name"],paths,keys))
         db.commit()
         check(db)
@@ -157,12 +250,13 @@ def apply(stage,root,meta,mapper,selected):
         with read_db(state) as state_db:
             current_ids.update(row[0] for row in state_db.execute("select id from projects"))
         active=[m for m in maps.values() if isinstance(m,dict) and current_ids.intersection(m.values())]
-        by_root={identity(info.get("rootPaths",[]),mapper):key for key,info in local.items()}
+        translator=mapper if SETTINGS in meta["files"] else None
+        by_root={identity(info.get("rootPaths",[]),translator):key for key,info in local.items()}
         for pid,name,paths,keys in records:
             key=by_root.get(identity(paths)) or str(uuid.uuid4())
+            by_root[identity(paths)]=key
             info=local.setdefault(key,dict(id=key,createdAt=now))
-            existing=[mapper.translate(r) for r in info.get("rootPaths",[])]
-            info.update(name=name,rootPaths=list(dict.fromkeys(paths+existing)),updatedAt=now)
+            info.update(name=name,rootPaths=paths,updatedAt=now)
             if key not in order:
                 order.append(key)
             for m in active:

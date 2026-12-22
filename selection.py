@@ -57,15 +57,19 @@ def merge_db(local: Path, incoming: Path, selected: set[str]) -> None:
         db.execute("attach database ? as src", (str(incoming),))
         db.execute("create temp table chosen(id text primary key)")
         db.executemany("insert into chosen values(?)", [(key,) for key in selected])
+        project_ids={}
         if "threads" in tables:
             require(not db.execute("select id from chosen except select id from src.threads").fetchone(),
                     "Список чатов изменился")
             for table, field in (("projects","project_id"), ("thread_sections","thread_section_id")):
                 if field not in tables["threads"] or table not in tables:
                     continue
-                ids = f"select {field} from src.threads where id in chosen and {field} not in (select id from main.{table})"
                 if table == "projects" and "project_roots" in tables:
-                    db.execute(f"insert into project_roots select * from src.project_roots where project_id in ({ids})")
+                    from projects import merge_ids
+                    project_ids=merge_ids(db,tables)
+                    db.create_function("local_project",1,project_ids.get)
+                    continue
+                ids = f"select {field} from src.threads where id in chosen and {field} not in (select id from main.{table})"
                 db.execute(f"insert into {table} select * from src.{table} where id in ({ids})")
         for table, cols in tables.items():
             field = next((f for f in ("thread_id","session_id","child_thread_id") if f in cols), None)
@@ -79,7 +83,10 @@ def merge_db(local: Path, incoming: Path, selected: set[str]) -> None:
                 db.execute(f"delete from main.{quoted} where {field} in chosen")
             else:
                 db.execute(f"delete from main.{quoted}")
-            db.execute(f"insert into main.{quoted}({fields}) select {fields} from src.{quoted} where {field} in chosen")
+            source=fields
+            if table=="threads" and project_ids:
+                source=source.replace('"project_id"','local_project("project_id")')
+            db.execute(f"insert into main.{quoted}({fields}) select {source} from src.{quoted} where {field} in chosen")
         if "turns" in tables:
             require(tables["turns"] == {"id","rollout","turn_id","position","final_agent_ordinal"}
                     and tables.get("facts") == {"turn","ordinal","fact_index","item_id","payload"},

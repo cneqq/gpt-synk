@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 import threading
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 worker=threading.local()
 
 

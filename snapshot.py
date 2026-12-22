@@ -128,15 +128,24 @@ def scan(root: Path, **options) -> dict:
             if p.name not in files:
                 continue
             cols=tables.get("threads",set())
-            if "projects" in tables:
+            period=options.get("days",0)
+            if "projects" in tables and not period:
                 projects+=db.execute("select count(*) from projects").fetchone()[0]
             if cols:
                 where=" where archived=0" if "archived" in cols and not options.get("archives") else ""
-                excluded=inactive(db,options.get("days",0))
-                chats+=sum(key not in excluded for key, in db.execute("select id from threads"+where))
+                excluded=inactive(db,period)
+                included={key for key, in db.execute("select id from threads"+where) if key not in excluded}
+                chats+=len(included)
                 if "cwd" in cols:
-                    roots.update(r[0] for r in db.execute("select distinct cwd from threads"+where) if r[0])
-            if "path" in tables.get("project_roots",set()):
+                    roots.update(cwd for key,cwd in db.execute("select id,cwd from threads"+where)
+                                 if cwd and key in included)
+                if period and "projects" in tables:
+                    from projects import catalog
+                    for project in catalog(db,root/SETTINGS):
+                        if included.intersection(project["threads"]):
+                            projects+=1
+                            roots.update(project["roots"])
+            if not period and "path" in tables.get("project_roots",set()):
                 roots.update(r[0] for r in db.execute("select path from project_roots") if r[0])
     return dict(chats=chats, projects=projects, roots=sorted(roots), databases=databases,
                 attachments=sum(n.startswith("attachments/") for n in files),

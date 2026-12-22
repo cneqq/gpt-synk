@@ -51,6 +51,98 @@ class Controls(unittest.TestCase):
             self.assertEqual(meta["projects_data"][0]["threads"],[key])
             self.assertEqual([n for n in meta["files"] if n.startswith("sessions/")],[f"sessions/{key}.jsonl"])
 
+    def sql(self,root,query,*args):
+        with closing(sqlite3.connect(root/"state_5.sqlite")) as db:
+            result=db.execute(query,args).fetchall()
+            db.commit()
+            return result
+
+    def merge_project(self,pid,path):
+        self.sql(self.src,"update threads set project_id='proj'")
+        self.sql(self.dst,"insert into projects values(?,'Local')",pid)
+        self.sql(self.dst,"insert into project_roots values(?,0,?)",pid,str(path))
+        self.sql(self.dst,"update threads set project_id=?",pid)
+        meta=transfer.export(self.src,self.package)
+        for _ in range(2):
+            transfer.install(self.package,self.dst,{},meta,lambda:None,selected={"fresh"})
+        return dict(self.sql(self.dst,"select id,project_id from threads"))
+
+    def test_same_roots_different_ids(self):
+        links=self.merge_project("local",str(self.home).upper())
+        self.assertEqual(links,{"fresh":"local","stale":"local"})
+        self.assertEqual(self.sql(self.dst,"select * from projects"),[("local","User title")])
+
+    def test_same_id_different_roots(self):
+        links=self.merge_project("proj",self.dst)
+        self.assertEqual(links["stale"],"proj")
+        self.assertNotEqual(links["fresh"],"proj")
+        self.assertEqual(dict(self.sql(self.dst,"select * from projects")),
+                         {"proj":"Local",links["fresh"]:"User title"})
+        self.assertEqual(sorted(self.sql(self.dst,"select project_id,path from project_roots")),
+                         sorted([("proj",str(self.dst)),(links["fresh"],str(self.home))]))
+
+    def test_repair_without_global_settings(self):
+        meta=transfer.export(self.src,self.package)
+        save=transfer.install(self.package,self.dst,{},meta,lambda:None,projects_only=True,selected=set())
+        self.assertEqual(self.sql(self.dst,"select distinct project_id from threads"),[("proj",)])
+        self.assertFalse((self.dst/snapshot.SETTINGS).exists())
+        transfer.restore(save/"complete.json",lambda:None)
+        self.assertEqual(self.sql(self.dst,"select distinct project_id from threads"),[(None,)])
+
+    def test_filtered_projects(self):
+        self.sql(self.src,"insert into projects values('other','Old')")
+        self.sql(self.src,"insert into project_roots values('other',0,?)",str(self.src))
+        self.sql(self.src,"update threads set project_id='other',cwd=? where id='stale'",str(self.src))
+        for days,pid in ((5,"proj"),(-5,"other")):
+            package=self.home/f"{days}.ctx"
+            meta=transfer.export(self.src,package,days=days)
+            summary=snapshot.scan(self.src,days=days)
+            self.assertEqual(summary["projects"],1)
+            self.assertEqual(summary["roots"],meta["roots"])
+            self.assertEqual([p["id"] for p in meta["projects_data"]],[pid])
+            self.assertEqual(meta["projects"],1)
+            target=self.home/f"out{days}"
+            transfer.install(package,target,{},meta,lambda:None)
+            self.assertEqual(self.sql(target,"select id from projects"),[(pid,)])
+            self.assertEqual(self.sql(target,"select project_id from project_roots"),[(pid,)])
+
+    def test_partial_root_match_is_separate(self):
+        self.sql(self.src,"insert into project_roots values('proj',1,?)",str(self.src))
+        links=self.merge_project("proj",self.home)
+        self.assertNotEqual(links["fresh"],links["stale"])
+        self.assertEqual(self.sql(self.dst,"select count(*) from project_roots"),[(3,)])
+
+    def test_filtered_030_package(self):
+        self.sql(self.src,"insert into projects values('other','Old')")
+        self.sql(self.src,"insert into project_roots values('other',0,?)",str(self.src))
+        with patch.object(operation,"VERSION","0.3.0"),patch.object(projects,"restrict_period",
+                side_effect=lambda state,settings,records,included:records):
+            meta=transfer.export(self.src,self.package,days=5)
+        self.assertEqual(len(meta["projects_data"]),2)
+        for repair in (False,True):
+            target=self.dst if repair else self.home/"empty"
+            transfer.install(self.package,target,{},meta,lambda:None,projects_only=repair)
+            self.assertEqual(self.sql(target,"select id from projects"),[("proj",)])
+
+    def test_filter_global_settings(self):
+        self.sql(self.src,"insert into projects values('other','Old')")
+        self.sql(self.src,"insert into project_roots values('other',0,?)",str(self.src))
+        self.sql(self.src,"update threads set project_id='other',cwd=? where id='stale'",str(self.src))
+        with closing(sqlite3.connect(self.src/snapshot.SETTINGS)) as db:
+            db.execute("create table settings(scope text,key text,value text,primary key(scope,key))")
+            values={"local-projects":{"a":{"rootPaths":[str(self.home)]},"b":{"rootPaths":[str(self.src)]}},
+                    "project-order":["a","b"],"thread-project-assignments":{"stale":{"projectId":"b"}}}
+            for k,v in values.items():
+                db.execute("insert into settings values('global',?,?)",(k,json.dumps(v)))
+            db.commit()
+        meta=transfer.export(self.src,self.package,settings=True,days=5)
+        dest=self.home/"new"
+        transfer.install(self.package,dest,{},meta,lambda:None)
+        with snapshot.read_db(dest/snapshot.SETTINGS) as db:
+            self.assertEqual(projects.setting(db,"project-order",[]),["a"])
+            self.assertEqual(set(projects.setting(db,"local-projects",{})),{"a"})
+            self.assertNotIn("stale",projects.setting(db,"thread-project-assignments",{}))
+
     def test_project_only(self):
         with closing(sqlite3.connect(self.dst/snapshot.SETTINGS)) as db:
             db.executescript("create table settings(scope text,key text,value text,primary key(scope,key));"

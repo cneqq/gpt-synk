@@ -977,7 +977,10 @@ class Window(QMainWindow):
             current=fingerprints(self.root)
             legacy=[]
             rows=choices(path,self.root,meta,legacy)
-            repair=projects.pending(self.root,dict(meta,projects_data=meta.get("projects_data",legacy)),Mapper(meta,self.root))
+            catalog=meta.get("projects_data",legacy)
+            if meta.get("options",{}).get("days"):
+                catalog=[p for p in catalog if p["threads"]]
+            repair=projects.pending(self.root,dict(meta,projects_data=catalog),Mapper(meta,self.root,saved_paths))
             previous=versions.baseline(self.history.home,self.root,meta["device"])
             if not rows:
                 return meta,current,None,previous,repair
@@ -986,6 +989,8 @@ class Window(QMainWindow):
             equal={k:(v,v) for k,v in here.items() if meta.get("versions",{}).get(k)==v}
             versions.baseline(self.history.home,self.root,meta["device"],equal)
             return meta,current,items,previous,repair
+        saved_paths={old:new for old,new in self.history.db.execute("select old,new from paths")
+                     if local_path(new) and Path(new).is_dir()}
         self.run("Сравнение снимков",compare,show)
 
     def closeEvent(self,event):
